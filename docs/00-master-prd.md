@@ -1,8 +1,9 @@
 # 00. 商业产品总览 PRD（Master PRD）
 
-> 状态：**已对齐（Phase 0 总览蓝图）**
-> 最后更新：2026-12-11
-> 关联文档：[01-product-definition.md](./01-product-definition.md) | [02-user-flow-and-state-machine.md](./02-user-flow-and-state-machine.md) | [03-architecture-and-contracts.md](./03-architecture-and-contracts.md)
+> 状态：**商业级 PRD 总览（已补齐 RBAC、回退规则、埋点与 M1~M6 分模块详设）**
+> 最后更新：2026-12-18
+> 关联文档：[01-product-definition.md](./01-product-definition.md) | [02-user-flow-and-state-machine.md](./02-user-flow-and-state-machine.md) | [03-architecture-and-contracts.md](./03-architecture-and-contracts.md) | [05-metrics-and-rbac.md](./05-metrics-and-rbac.md)
+> 分模块详设：[M1](./modules/m1-cohort-batch.md) | [M2](./modules/m2-qc-desensitize.md) | [M3](./modules/m3-intent-model-dispatch.md) | [M4](./modules/m4-roi-review-refine.md) | [M5](./modules/m5-stats-plot-chat.md) | [M6](./modules/m6-audit-export.md)
 
 ---
 
