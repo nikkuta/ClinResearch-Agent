@@ -178,11 +178,18 @@
 
         <!-- M1/M2 Batch Ingest & HITL-1 -->
         <div class="card">
-          <strong style="font-size:12px">M1/M2 批次导入、Cohort 临床表与质控</strong>
+          <strong style="font-size:12px">M1/M2 批次导入、外部集隔离与质控</strong>
           <div class="row" style="margin-top:6px">
             <input id="batchDir" placeholder="本地 DICOM 目录绝对路径" style="width:100%" />
             <input id="csvPath" placeholder="临床 CSV 路径 (可选，支持 Cohort 统一挂载)" style="flex:1" />
             <input id="groupCol" placeholder="分组列" style="width:72px" />
+          </div>
+          <div class="row" style="margin-top:6px">
+            <select id="batchRole">
+              <option value="INTERNAL_TRAIN">内部训练集 (INTERNAL_TRAIN)</option>
+              <option value="EXTERNAL_TEST">外部验证集 (EXTERNAL_TEST)</option>
+            </select>
+            <input id="centerCode" placeholder="脱敏中心代号 (如 CENTER_A)" style="flex:1" />
           </div>
           <div class="row" style="margin-top:6px">
             <button class="sm" onclick="ingestBatch()">导入批次并质控</button>
@@ -227,10 +234,26 @@
           <div id="figuresBox" class="row" style="margin-top:6px"></div>
         </div>
 
+        <!-- v1.2 Publication-Grade Modeling, ICC & Manuscript Delivery -->
+        <div class="card">
+          <strong style="font-size:12px">v1.2 论文级确定性建模、ICC 与发文骨架（纯 CPU）</strong>
+          <div class="row" style="margin-top:6px">
+            <input id="clinPredictors" placeholder="临床预测列 (逗号分隔, 如 age,smoking)" style="width:100%" />
+            <input id="survTimeCol" placeholder="随访时间列 (可选)" style="flex:1" />
+            <input id="survEventCol" placeholder="结局事件列 0/1 (可选)" style="flex:1" />
+          </div>
+          <div class="row" style="margin-top:6px">
+            <button class="sm sec" onclick="runICC()">ICC(2,1) 稳定性</button>
+            <button class="sm" onclick="runModeling()">LASSO+三模型+生存</button>
+            <button class="sm sec" onclick="generateManuscript()">纳排图 & 论文骨架</button>
+          </div>
+          <pre id="v12Output" style="margin-top:6px">尚未运行 v1.2 科研建模套件。</pre>
+        </div>
+
         <!-- M6 Audit Export -->
         <div class="card">
           <div class="row" style="justify-content:space-between">
-            <strong style="font-size:12px">M6 可复现科研工程包</strong>
+            <strong style="font-size:12px">M6 可复现科研工程包（含论文骨架与纳排图）</strong>
             <div class="row">
               <button class="sm" onclick="exportBundle()">PI 签发 ZIP</button>
               <a id="downloadLink" class="hidden" target="_blank"><button class="sm sec">下载</button></a>
@@ -416,7 +439,9 @@
       const res = await api(`/api/cohorts/${currentCohortId}/batches/ingest`, 'POST', {
         batch_dir: document.getElementById('batchDir').value.trim(),
         csv_path: document.getElementById('csvPath').value.trim() || null,
-        group_col: document.getElementById('groupCol').value.trim() || null
+        group_col: document.getElementById('groupCol').value.trim() || null,
+        batch_role: document.getElementById('batchRole').value,
+        center_code: document.getElementById('centerCode').value.trim()
       });
       addStep((res.ok ? '✓ ' : '⚠ ') + res.message);
       addMsg('agent', res.qc_explanation ? res.qc_explanation.explanation : res.message);
@@ -535,6 +560,47 @@
         confirmed_by_pi: document.getElementById('ovConfirm').checked
       });
       closeOverrideModal();
+    }
+    async function runICC() {
+      const res = await api(`/api/cohorts/${currentCohortId}/icc`, 'POST', {
+        observer_a: 'primary', observer_b: 'reader_2', icc_threshold: 0.75,
+        dpi: parseInt(document.getElementById('dpiSelect').value, 10)
+      });
+      document.getElementById('v12Output').textContent = res.ok ? res.message : JSON.stringify(res, null, 2);
+      if (res.ok && res.data.icc_plot_path) {
+        const fname = res.data.icc_plot_path.split('/').pop();
+        document.getElementById('figuresBox').innerHTML += `<img src="/api/cohorts/${currentCohortId}/figures/${fname}?t=${Date.now()}" style="width:100%;border:1px solid var(--border);border-radius:6px" />`;
+      }
+    }
+    async function runModeling() {
+      const preds = document.getElementById('clinPredictors').value.split(',').map(s => s.trim()).filter(Boolean);
+      const res = await api(`/api/cohorts/${currentCohortId}/modeling`, 'POST', {
+        group_col: document.getElementById('groupCol').value.trim() || 'clinical_group',
+        clinical_predictors: preds,
+        use_icc_filter: true,
+        target_nodule_policy: document.getElementById('nodulePolicy').value,
+        time_col: document.getElementById('survTimeCol').value.trim() || null,
+        event_col: document.getElementById('survEventCol').value.trim() || null,
+        dpi: parseInt(document.getElementById('dpiSelect').value, 10)
+      });
+      document.getElementById('v12Output').textContent = res.ok ? res.message : JSON.stringify(res, null, 2);
+      if (res.ok && res.data.figure_paths) {
+        const fb = document.getElementById('figuresBox');
+        res.data.figure_paths.forEach(p => {
+          const fname = p.split('/').pop();
+          fb.innerHTML += `<img src="/api/cohorts/${currentCohortId}/figures/${fname}?t=${Date.now()}" style="width:100%;border:1px solid var(--border);border-radius:6px" />`;
+        });
+      }
+    }
+    async function generateManuscript() {
+      const res = await api(`/api/cohorts/${currentCohortId}/manuscript`, 'POST', {
+        dpi: parseInt(document.getElementById('dpiSelect').value, 10)
+      });
+      document.getElementById('v12Output').textContent = res.ok ? res.data.manuscript_preview : JSON.stringify(res, null, 2);
+      if (res.ok && res.data.flowchart_png_path) {
+        const fname = res.data.flowchart_png_path.split('/').pop();
+        document.getElementById('figuresBox').innerHTML += `<img src="/api/cohorts/${currentCohortId}/figures/${fname}?t=${Date.now()}" style="width:100%;border:1px solid var(--border);border-radius:6px" />`;
+      }
     }
     async function exportBundle() {
       const res = await api(`/api/cohorts/${currentCohortId}/export`, 'POST');

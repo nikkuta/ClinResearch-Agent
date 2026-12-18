@@ -66,6 +66,8 @@ class IngestBatchReq(BaseModel):
     csv_path: str | None = None
     patient_id_col: str = "PatientID"
     group_col: str | None = None
+    batch_role: str = "INTERNAL_TRAIN"
+    center_code: str = ""
     qc_rules: QCRules | None = None
 
 
@@ -108,6 +110,7 @@ class ROIRefineReq(BaseModel):
     morph_delta_mm: float = 0.0
     lobe_override: str | None = None
     roi_id: str | None = None
+    observer_id: str = "primary"
 
 
 class StatsReq(BaseModel):
@@ -134,6 +137,38 @@ class ChatExplainReq(BaseModel):
     viewer_context: dict[str, Any] | None = None
 
 
+class ICCImportMasksReq(BaseModel):
+    mask_dir: str
+    observer_id: str = "reader_2"
+
+
+class ICCReq(BaseModel):
+    observer_a: str = "primary"
+    observer_b: str = "reader_2"
+    icc_type: str = "ICC(2,1)"
+    icc_threshold: float = 0.75
+    min_icc_cases: int = 5
+    dpi: int = 300
+
+
+class ModelingReq(BaseModel):
+    group_col: str = "clinical_group"
+    positive_label: str | None = None
+    clinical_predictors: list[str] = Field(default_factory=list)
+    use_icc_filter: bool = True
+    target_nodule_policy: str = "user_selected"
+    filters: dict[str, Any] = Field(default_factory=dict)
+    time_col: str | None = None
+    event_col: str | None = None
+    min_group_size: int = 5
+    min_survival_events: int = 5
+    dpi: int = 300
+
+
+class ManuscriptReq(BaseModel):
+    dpi: int = 300
+
+
 def _parse_role(x_user_role: str | None) -> UserRole:
     try:
         return UserRole((x_user_role or "PI").strip().upper())
@@ -156,7 +191,7 @@ def create_app(
     use_offline = offline_llm if offline_llm is not None else (os.environ.get("CLINRESEARCH_OFFLINE_LLM", "0") == "1")
     llm_client = LLMClient(gpu_mutex=gpu_mutex, offline_mode=use_offline, privacy_mode=eff_privacy)
 
-    app = FastAPI(title="ClinResearch Agent", version="1.1.0")
+    app = FastAPI(title="ClinResearch Agent", version="1.2.0")
     app.state.store = store
     app.state.sm = sm
     app.state.gpu_mutex = gpu_mutex
@@ -353,6 +388,8 @@ def create_app(
             group_col=req.group_col,
             qc_rules=req.qc_rules,
             role=role,
+            batch_role=req.batch_role,
+            center_code=req.center_code,
         )
         out = res.model_dump()
         if not res.ok:
@@ -640,6 +677,7 @@ def create_app(
                 lobe_label=d["lobe_label"],
                 lobe_override=d["lobe_override"],
                 is_target_nodule=True,
+                observer_id=req.observer_id,
                 qa_flags=[],
                 preview_png=d["preview_png"],
                 reviewed_by_role=role.value,
@@ -681,6 +719,8 @@ def create_app(
 
         approved_rois = store.list_rois(cohort_id, batch_id=batch_id, status=ROIStatus.APPROVED.value)
         cases_by_pid = {c["pseudo_id"]: c for c in store.list_cases(cohort_id, batch_id=batch_id)}
+        batch_info = store.get_batch(batch_id) or {}
+        b_role = str(batch_info.get("batch_role") or "INTERNAL_TRAIN")
         items = []
         for r in approved_rois:
             c = cases_by_pid.get(r["pseudo_id"])
@@ -689,6 +729,8 @@ def create_app(
             items.append(
                 {
                     "batch_id": batch_id,
+                    "batch_role": b_role,
+                    "observer_id": str(r.get("observer_id") or "primary"),
                     "pseudo_id": r["pseudo_id"],
                     "patient_hash": c["patient_hash"],
                     "series_instance_uid": c["series_instance_uid"],
@@ -832,13 +874,154 @@ def create_app(
             )
         return res.model_dump()
 
+    # --- v1.2: ICC Feature Stability, Publication-Grade Modeling Suite & Manuscript Skeleton ---
+    @app.post("/api/cohorts/{cohort_id}/icc/import-masks")
+    def import_icc_masks(
+        cohort_id: str, req: ICCImportMasksReq, x_user_role: str | None = Header(default="PI")
+    ) -> dict[str, Any]:
+        role = _parse_role(x_user_role)
+        from src.tools.icc_stability import import_second_observer_masks
+
+        res = import_second_observer_masks(
+            store=store,
+            cohort_id=cohort_id,
+            mask_dir=req.mask_dir,
+            observer_id=req.observer_id,
+        )
+        if res.ok:
+            store.record_event(
+                event_name="icc_masks_imported",
+                operator_role=role.value,
+                cohort_id=cohort_id,
+                payload={"observer_id": req.observer_id, "matched_count": res.data.get("matched_count", 0)},
+            )
+        return res.model_dump()
+
+    @app.post("/api/cohorts/{cohort_id}/icc")
+    def run_icc_endpoint(
+        cohort_id: str, req: ICCReq, x_user_role: str | None = Header(default="PI")
+    ) -> dict[str, Any]:
+        role = _parse_role(x_user_role)
+        from src.tools.icc_stability import run_icc_stability
+
+        pq_path = store.feature_parquet_path(cohort_id)
+        out_dir = base_work / "icc" / cohort_id
+        res = run_icc_stability(
+            output_dir=out_dir,
+            feature_parquet_path=pq_path,
+            observer_a=req.observer_a,
+            observer_b=req.observer_b,
+            icc_type=req.icc_type,
+            icc_threshold=req.icc_threshold,
+            min_icc_cases=req.min_icc_cases,
+            dpi=req.dpi,
+        )
+        if res.ok:
+            store.save_icc_run(
+                cohort_id=cohort_id,
+                observer_a=req.observer_a,
+                observer_b=req.observer_b,
+                icc_threshold=req.icc_threshold,
+                result=res.data,
+                created_by_role=role.value,
+            )
+            store.record_event(
+                event_name="icc_completed",
+                operator_role=role.value,
+                cohort_id=cohort_id,
+                payload={
+                    "n_paired": res.data["n_paired_patients"],
+                    "n_stable": res.data["n_stable_features"],
+                    "n_dropped": res.data["n_dropped_features"],
+                },
+            )
+        return res.model_dump()
+
+    @app.post("/api/cohorts/{cohort_id}/modeling")
+    def run_modeling_endpoint(
+        cohort_id: str, req: ModelingReq, x_user_role: str | None = Header(default="PI")
+    ) -> dict[str, Any]:
+        role = _parse_role(x_user_role)
+        from src.tools.modeling_engine import run_research_modeling
+
+        cohort = store.get_cohort(cohort_id) or {}
+        meta = cohort.get("metadata", {})
+        stable_feats: list[str] | None = None
+        if req.use_icc_filter:
+            latest_icc = store.get_latest_icc_run(cohort_id)
+            if latest_icc and latest_icc.get("result", {}).get("stable_features"):
+                stable_feats = list(latest_icc["result"]["stable_features"])
+
+        pq_path = store.feature_parquet_path(cohort_id)
+        out_dir = base_work / "modeling" / cohort_id
+        res = run_research_modeling(
+            feature_parquet_path=pq_path,
+            output_dir=out_dir,
+            group_col=req.group_col,
+            positive_label=req.positive_label,
+            clinical_csv_path=meta.get("cohort_csv_path"),
+            patient_id_col=meta.get("cohort_patient_id_col", "PatientID"),
+            clinical_predictors=req.clinical_predictors,
+            stable_features=stable_feats,
+            target_nodule_policy=req.target_nodule_policy,
+            filters=req.filters,
+            time_col=req.time_col,
+            event_col=req.event_col,
+            min_group_size=req.min_group_size,
+            min_survival_events=req.min_survival_events,
+            dpi=req.dpi,
+        )
+        if res.ok:
+            store.save_modeling_run(
+                cohort_id=cohort_id,
+                config=req.model_dump(),
+                result=res.data,
+                created_by_role=role.value,
+            )
+            store.record_event(
+                event_name="modeling_completed",
+                operator_role=role.value,
+                cohort_id=cohort_id,
+                payload={
+                    "n_train": res.data["n_train_patients"],
+                    "n_external": res.data["n_external_patients"],
+                    "n_lasso_features": res.data["lasso"]["n_selected_features"],
+                    "has_survival": res.data["survival"] is not None,
+                },
+            )
+        return res.model_dump()
+
+    @app.post("/api/cohorts/{cohort_id}/manuscript")
+    def generate_manuscript_endpoint(
+        cohort_id: str, req: ManuscriptReq, x_user_role: str | None = Header(default="PI")
+    ) -> dict[str, Any]:
+        role = _parse_role(x_user_role)
+        from src.tools.manuscript_generator import generate_manuscript_and_flowchart
+
+        out_dir = base_work / "manuscript" / cohort_id
+        res = generate_manuscript_and_flowchart(
+            store=store,
+            cohort_id=cohort_id,
+            output_dir=out_dir,
+            dpi=req.dpi,
+        )
+        if res.ok:
+            store.record_event(
+                event_name="manuscript_generated",
+                operator_role=role.value,
+                cohort_id=cohort_id,
+                payload={"compliance_passed": True, "numeric_consistency_passed": True},
+            )
+        return res.model_dump()
+
     @app.get("/api/cohorts/{cohort_id}/figures/{filename}")
     def get_figure(cohort_id: str, filename: str) -> FileResponse:
         safe_name = Path(filename).name
-        fig_path = base_work / "stats" / cohort_id / "figures" / safe_name
-        if not fig_path.exists():
-            raise HTTPException(status_code=404, detail="Figure not found")
-        return FileResponse(str(fig_path), media_type="image/png")
+        for subdir in ("stats", "modeling", "icc", "manuscript"):
+            fig_path = base_work / subdir / cohort_id / "figures" / safe_name
+            if fig_path.exists():
+                return FileResponse(str(fig_path), media_type="image/png")
+        raise HTTPException(status_code=404, detail="Figure not found")
 
     # --- M6: Reproducible Audit Bundle Export ---
     @app.post("/api/cohorts/{cohort_id}/export")

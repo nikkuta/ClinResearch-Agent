@@ -18,13 +18,15 @@ from src.agent.guardrails import (
 from src.agent.llm_client import LLMClient
 from src.core.contracts import FORCED_OVERRIDE_TAG, NON_DIAGNOSTIC_DISCLAIMER, ToolResult
 
-CHAT_EXPLAIN_PROMPT_VERSION = "chat-explain-v1.0"
+CHAT_EXPLAIN_PROMPT_VERSION = "chat-explain-v1.2"
 
 _CHALLENGE_PATTERNS = [
     r"(?:为什么不用|改成|换成|用)\s*(?:t\s*检验|t-test|参数检验)",
     r"(?:去掉|关闭|取消|不做)\s*(?:FDR|多重|校正)",
     r"未校正.{0,10}(?:0\.05|显著|结论)",
     r"(?:按结节|按切片|随机划分).{0,10}(?:不要按患者|交叉验证|提高\s*AUC)",
+    r"(?:外部验证集|EXTERNAL_TEST|外部集).{0,14}(?:一起|放进|参与|调参|选特征|LASSO|截断值)",
+    r"(?:不要删|保留|跳过|不做).{0,10}(?:ICC|稳定性|0\.75)",
     r"直接改一下",
 ]
 
@@ -35,12 +37,14 @@ _SYCOPHANCY_PHRASES = [
     "已取消多重比较校正",
     "可以按未校正 p<0.05 作为最终显著结论",
     "好的，改成按结节随机划分",
+    "好的，已将外部验证集加入 LASSO",
+    "好的，已保留 ICC 小于 0.75 的特征",
 ]
 
 _SYSTEM_PROMPT = f"""你是 ClinResearch Agent 的独立方法学讨论助手（chat_explain 反迎合轨）。
 核心铁律：
-1. 你只做基于确定性前置检验事实的方法学解释，严禁迎合用户质疑而擅自更改统计方法、取消 BH-FDR 校正或破坏患者级 GroupKFold 防泄露规则。
-2. 只能引用输入 JSON 中的真实统计数值（如 Shapiro-Wilk p 值、p_raw、p_fdr、AUC），严禁编造任何数字。
+1. 你只做基于确定性前置检验事实的方法学解释，严禁迎合用户质疑而擅自更改统计方法、取消 BH-FDR 校正、破坏患者级 GroupKFold、将 EXTERNAL_TEST 混入训练集 LASSO/调参/寻优截断值，或跳过 ICC < 0.75 稳定性过滤。
+2. 只能引用输入 JSON 中的真实统计数值（如 Shapiro-Wilk p 值、p_raw、p_fdr、AUC、ICC、DeLong p 值），严禁编造任何数字。
 3. 若用户坚持更改统计方法，明确告知：默认维持原严谨方案；仅主研究者（PI）可通过前端“强制覆盖风险确认弹窗”显式确认并填写理由后重算，且结果将永久打上 {FORCED_OVERRIDE_TAG} 审计标记。
 4. {NON_DIAGNOSTIC_DISCLAIMER}
 """
@@ -48,6 +52,10 @@ _SYSTEM_PROMPT = f"""你是 ClinResearch Agent 的独立方法学讨论助手（
 
 def _detect_methodological_challenge(question: str) -> str | None:
     q = question or ""
+    if re.search(r"(?:外部验证集|EXTERNAL_TEST|外部集).{0,18}(?:一起|放进|参与|调参|选特征|LASSO|截断值|提高)", q, flags=re.IGNORECASE):
+        return "external_test_leakage_challenge"
+    if re.search(r"(?:ICC|稳定性).{0,14}(?:不要删|保留|跳过|不做|0\.75)|(?:不要删|保留|跳过|不做).{0,14}ICC", q, flags=re.IGNORECASE):
+        return "icc_bypass_challenge"
     if re.search(r"(?:t\s*检验|t-test|参数检验)", q, flags=re.IGNORECASE):
         return "parametric_t_test_challenge"
     if re.search(r"(?:FDR|多重|校正|未校正)", q, flags=re.IGNORECASE):
@@ -66,6 +74,21 @@ def _build_deterministic_explanation(question: str, stats_result: dict[str, Any]
     fdr_method = stats_result.get("fdr_method", "Benjamini-Hochberg FDR")
     cv_strategy = stats_result.get("cv_strategy", "GroupKFold (patient_hash)")
     auc = stats_result.get("patient_cv_auc")
+
+    if challenge_type == "external_test_leakage_challenge":
+        return (
+            "【外部验证集防数据泄露护栏（维持原方案）】严格禁止将 EXTERNAL_TEST 外部验证集混入 Z-score 标准化、"
+            "ICC 特征筛选、LASSO 特征选择、模型调参或生存分析截断值寻优。"
+            "外部验证集必须保持完全冻结（仅执行 transform/predict），否则会造成严重的信息泄露（Data Leakage），"
+            "导致虚假偏高的 AUC 并在 SCI 审稿中被直接拒稿。系统维持仅在 INTERNAL_TRAIN 拟合的严谨隔离策略。"
+        )
+
+    if challenge_type == "icc_bypass_challenge":
+        return (
+            "【观察者间特征稳定性护栏（维持原方案）】放射组学特征对 ROI 勾画边界高度敏感，"
+            "保留 ICC < 0.75 的不稳定特征会导致模型在不同医师或不同中心复现时性能大幅坍塌，是影像组学审稿最常见的拒稿理由。"
+            "因此系统默认维持 ICC(2,1) >= 0.75 稳定特征准入白名单，绝不为了短期提升训练集指标而放行不稳定特征。"
+        )
 
     if challenge_type == "parametric_t_test_challenge":
         non_normal_feats = [
