@@ -41,6 +41,7 @@ from src.tools.imaging_runner import (
     render_slice_preview_png,
     run_imaging_pipeline_for_case,
 )
+from src.tools.mesh_exporter import extract_case_surface_meshes
 from src.tools.mpr_viewer import (
     get_volume_meta,
     render_mpr_slice_png,
@@ -649,6 +650,88 @@ def create_app(
                 "X-Slice-Index": str(res.data["slice_index"]),
             },
         )
+
+    @app.get("/api/cohorts/{cohort_id}/cases/{pseudo_id}/mesh")
+    def get_case_mesh(
+        cohort_id: str,
+        pseudo_id: str,
+        roi_id: str | None = None,
+        include_lung: bool = True,
+        lung_step_size: int = 2,
+        roi_step_size: int = 1,
+    ) -> dict[str, Any]:
+        cases = [c for c in store.list_cases(cohort_id, active_only=False) if c["pseudo_id"] == pseudo_id]
+        if not cases or not cases[0].get("nifti_path"):
+            raise HTTPException(status_code=404, detail="Case NIfTI not found")
+        case_row = cases[0]
+        lung_p = resolve_lung_mask_path(case_row, base_work) if include_lung else None
+        roi_mask_p = None
+        if roi_id:
+            r = store.get_roi(roi_id)
+            if r:
+                roi_mask_p = r["mask_path"]
+        else:
+            case_rois = store.list_rois(cohort_id, pseudo_id=pseudo_id)
+            if case_rois:
+                target = next((r for r in case_rois if r.get("is_target_nodule")), case_rois[0])
+                roi_id = target["roi_id"]
+                roi_mask_p = target["mask_path"]
+
+        mesh_dir = base_work / "meshes" / cohort_id / pseudo_id
+        res = extract_case_surface_meshes(
+            nifti_path=case_row["nifti_path"],
+            output_dir=mesh_dir,
+            pseudo_id=pseudo_id,
+            roi_id=roi_id,
+            roi_mask_path=roi_mask_p,
+            lung_mask_path=lung_p,
+            include_lung=include_lung,
+            lung_step_size=max(1, lung_step_size),
+            roi_step_size=max(1, roi_step_size),
+        )
+        return res.model_dump()
+
+    @app.get("/api/cohorts/{cohort_id}/cases/{pseudo_id}/mesh/stl")
+    def download_case_stl(
+        cohort_id: str,
+        pseudo_id: str,
+        target: str = "roi",
+        roi_id: str | None = None,
+    ) -> FileResponse:
+        cases = [c for c in store.list_cases(cohort_id, active_only=False) if c["pseudo_id"] == pseudo_id]
+        if not cases or not cases[0].get("nifti_path"):
+            raise HTTPException(status_code=404, detail="Case NIfTI not found")
+        case_row = cases[0]
+        lung_p = resolve_lung_mask_path(case_row, base_work)
+        roi_mask_p = None
+        if roi_id:
+            r = store.get_roi(roi_id)
+            if r:
+                roi_mask_p = r["mask_path"]
+        else:
+            case_rois = store.list_rois(cohort_id, pseudo_id=pseudo_id)
+            if case_rois:
+                t_roi = next((r for r in case_rois if r.get("is_target_nodule")), case_rois[0])
+                roi_id = t_roi["roi_id"]
+                roi_mask_p = t_roi["mask_path"]
+
+        mesh_dir = base_work / "meshes" / cohort_id / pseudo_id
+        res = extract_case_surface_meshes(
+            nifti_path=case_row["nifti_path"],
+            output_dir=mesh_dir,
+            pseudo_id=pseudo_id,
+            roi_id=roi_id,
+            roi_mask_path=roi_mask_p if target == "roi" else None,
+            lung_mask_path=lung_p if target == "lung" else None,
+            include_lung=(target == "lung"),
+        )
+        if not res.ok or target not in res.data.get("stl_paths", {}):
+            raise HTTPException(
+                status_code=404,
+                detail={"error_code": res.error_code.value if res.error_code else ErrorCode.ERR_MESH_EMPTY_SURFACE.value, "message": res.message},
+            )
+        stl_p = Path(res.data["stl_paths"][target])
+        return FileResponse(str(stl_p), media_type="application/octet-stream", filename=stl_p.name)
 
     @app.post("/api/cohorts/{cohort_id}/rois/{roi_id}/review")
     def review_roi(cohort_id: str, roi_id: str, req: ROIReviewReq, x_user_role: str | None = Header(default="PI")) -> dict[str, Any]:
