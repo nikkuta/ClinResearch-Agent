@@ -10,12 +10,22 @@ profiles:
     est_vram_gb: 0.0
     timeout_seconds: 30
 
+  qwen25_14b_local:
+    provider: "ollama"
+    model_name: "qwen2.5:14b-instruct-q4_K_M"
+    base_url: "http://127.0.0.1:11434"
+    uses_local_gpu: true
+    est_vram_gb: 9.0
+    num_ctx: 8192
+    timeout_seconds: 90
+
   qwen25_7b_local:
     provider: "ollama"
     model_name: "qwen2.5:7b-instruct-q4_K_M"
     base_url: "http://127.0.0.1:11434"
     uses_local_gpu: true
     est_vram_gb: 4.7
+    num_ctx: 8192
     timeout_seconds: 60
 
   llama31_8b_local:

@@ -168,3 +168,45 @@ def test_qc_explainer_and_anti_sycophancy_chat_explain() -> None:
     summary = build_safe_stats_summary(stats_result)
     assert check_non_diagnostic_compliance(summary).ok is True
     assert verify_numeric_consistency(summary, stats_result).ok is True
+
+
+def test_qwen25_14b_profile_and_ollama_num_ctx(monkeypatch: Any) -> None:
+    client = LLMClient(profile_name="qwen25_14b_local", privacy_mode="LOCAL_ONLY")
+    assert client.provider == "ollama"
+    assert client.model_name == "qwen2.5:14b-instruct-q4_K_M"
+    assert client.uses_local_gpu is True
+    assert client.num_ctx == 8192
+    assert client.is_live_available() is True
+
+    captured: dict[str, Any] = {}
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {"message": {"content": "ok"}}
+
+    class _FakeHttpxClient:
+        def __init__(self, timeout: float) -> None:
+            captured["timeout"] = timeout
+
+        def __enter__(self) -> "_FakeHttpxClient":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def post(self, url: str, json: dict[str, Any]) -> _FakeResp:
+            captured["url"] = url
+            captured["payload"] = json
+            return _FakeResp()
+
+    monkeypatch.setattr("src.agent.llm_client.httpx.Client", _FakeHttpxClient)
+    resp = client.chat(system_prompt="sys", user_prompt="usr")
+    assert resp["ok"] is True
+    assert captured["url"].endswith("/api/chat")
+    assert captured["payload"]["model"] == "qwen2.5:14b-instruct-q4_K_M"
+    assert captured["payload"]["options"]["num_ctx"] == 8192
+    assert captured["timeout"] == 90.0
+

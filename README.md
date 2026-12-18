@@ -30,7 +30,7 @@
 
 ---
 
-## 3. 本地部署与运行指南（适配 RTX 4060 8GB）
+## 3. 本地部署与运行指南（适配 RTX 4060 8GB / RTX 4060 Ti 16GB）
 
 ### 3.1 环境安装（Python >= 3.11）
 ```bash
@@ -40,13 +40,17 @@ pip install -e ".[dev]"
 ```
 
 ### 3.2 LLM 双模配置（`configs/llm_profiles.yaml`）
-- **模式 A（轻量 API，不占本地 4060 显存，推荐开发与对照组）**：
+- **模式 A（轻量 API，不占本地显存，推荐开发与对照组）**：
   ```bash
   export DEEPSEEK_API_KEY="sk-your-key"
   ```
-- **模式 B（完全离线本地部署，适配 `RTX 4060` 8GB VRAM via Ollama）**：
+- **模式 B（完全离线本地部署，via Ollama，通过 `gpu_mutex` 与影像子进程严格分时互斥）**：
   ```bash
-  ollama pull qwen2.5:7b-instruct-q4_K_M   # ~4.7GB VRAM，系统通过 gpu_mutex 与影像子进程严格分时互斥
+  # RTX 4060 Ti 16GB 推荐主选（qwen25_14b_local，权重 ~9.0GB，num_ctx=8192 峰值 ~11–12.5GB）
+  ollama pull qwen2.5:14b-instruct-q4_K_M
+
+  # RTX 4060 8GB 基准主选（qwen25_7b_local，~4.7GB VRAM）
+  ollama pull qwen2.5:7b-instruct-q4_K_M
   ```
 - **无网/纯确定性调试模式**：
   ```bash

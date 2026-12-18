@@ -142,11 +142,12 @@ ClinResearch-Agent/
 - **隐私硬开关（`PRIVACY_MODE`）**：支持 `LOCAL_ONLY`（医院商业交付默认，底层代码拒绝一切外部 HTTP LLM 调用）与 `HYBRID_DEV`（仅限开发与离线评测期调用 DeepSeek API 作为对照组）。
 
 ### LLM 双模选型（第 5 步离线评测将实测输出五维对比数据）
-- **开发/高上限对照组（仅 `HYBRID_DEV` 模式可用）**：`DeepSeek-Chat (API)`（轻量 API，不占本地 4060 显存）。
-- **本地离线候选组（适配 `RTX 4060` 8GB 显存，via Ollama）**：
-  1. `Qwen2.5-7B-Instruct (Q4_K_M)`（~4.7GB VRAM，中文医学科研指令遵循主选）
-  2. `Llama-3.1-8B-Instruct (Q4_K_M)`（~4.9GB VRAM，JSON 工具调用对照组）
-  3. `Qwen2.5-3B-Instruct (Q4_K_M)`（~2.2GB VRAM，低显存高速度对照组）
+- **开发/高上限对照组（仅 `HYBRID_DEV` 模式可用）**：`DeepSeek-Chat (API)`（轻量 API，不占本地显存）。
+- **本地离线候选组（via Ollama，`gpu_mutex` 串行隔离）**：
+  1. `Qwen2.5-14B-Instruct (Q4_K_M)`（权重 ~9.0GB，`num_ctx=8192` 下总显存约 11~12.5GB，适配 `RTX 4060 Ti` 16GB 推荐主选）
+  2. `Qwen2.5-7B-Instruct (Q4_K_M)`（~4.7GB VRAM，适配 `RTX 4060` 8GB 基准主选）
+  3. `Llama-3.1-8B-Instruct (Q4_K_M)`（~4.9GB VRAM，JSON 工具调用对照组）
+  4. `Qwen2.5-3B-Instruct (Q4_K_M)`（~2.2GB VRAM，低显存高速度对照组）
 
 ---
 

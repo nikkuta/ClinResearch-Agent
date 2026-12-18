@@ -37,6 +37,8 @@ class LLMClient:
         self.provider: str = self.profile.get("provider", "offline")
         self.base_url: str = self.profile.get("base_url", "")
         self.uses_local_gpu: bool = bool(self.profile.get("uses_local_gpu", False))
+        raw_num_ctx = self.profile.get("num_ctx")
+        self.num_ctx: int | None = int(raw_num_ctx) if raw_num_ctx is not None else None
         self.timeout_seconds: float = float(self.profile.get("timeout_seconds", 30.0))
         self.gpu_mutex = gpu_mutex or GPUMutex()
         self.offline_mode = offline_mode
@@ -116,10 +118,13 @@ class LLMClient:
                     }
 
             if self.provider == "ollama":
+                ollama_options: dict[str, Any] = {"temperature": temperature}
+                if self.num_ctx is not None:
+                    ollama_options["num_ctx"] = self.num_ctx
                 payload = {
                     "model": self.model_name,
                     "stream": False,
-                    "options": {"temperature": temperature},
+                    "options": ollama_options,
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
