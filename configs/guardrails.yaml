@@ -1,0 +1,17 @@
+qc:
+  require_modality: "CT"
+  max_slice_thickness_mm: 3.0
+  min_slices_per_series: 10
+  batch_effect_thickness_spread_mm: 1.5
+  desensitize_salt: "clinresearch-local-salt-v1"
+
+non_diagnostic_guardrails:
+  forbidden_terms:
+    - "确诊"
+    - "恶性概率"
+    - "良恶性"
+    - "建议手术"
+    - "建议化疗"
+    - "建议放疗"
+    - "临床诊断"
+    - "抗肿瘤治疗"
