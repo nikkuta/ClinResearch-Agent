@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClinResearch Agent — 科室级非诊断医学影像科研工作台</title>
+  <style>
+    :root {
+      --bg: #f4f7f9; --card: #ffffff; --ink: #0f172a; --muted: #475569;
+      --primary: #0f766e; --primary-dark: #115e59; --danger: #b91c1c;
+      --warn: #b45309; --border: #cbd5e1;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--ink); }
+    .disclaimer {
+      background: #0f172a; color: #f8fafc; padding: 10px 20px; font-size: 13px;
+      display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    }
+    .disclaimer strong { color: #fbbf24; }
+    .role-select { background: #1e293b; color: #fff; border: 1px solid #475569; padding: 4px 8px; border-radius: 6px; }
+    .layout { display: grid; grid-template-columns: 260px 1fr; min-height: calc(100vh - 44px); }
+    aside { background: #fff; border-right: 1px solid var(--border); padding: 16px; }
+    main { padding: 20px; max-width: 1200px; }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+    .tab {
+      padding: 8px 14px; border: 1px solid var(--border); background: #fff;
+      border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
+    }
+    .tab.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+      padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 2px rgba(0,0,0,.04);
+    }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+    input, textarea, select {
+      border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 13px;
+    }
+    button {
+      background: var(--primary); color: #fff; border: none; border-radius: 6px;
+      padding: 8px 14px; cursor: pointer; font-weight: 600; font-size: 13px;
+    }
+    button:hover { background: var(--primary-dark); }
+    button.secondary { background: #475569; }
+    button.danger { background: var(--danger); }
+    .cohort-item {
+      padding: 10px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px;
+      cursor: pointer; font-size: 13px;
+    }
+    .cohort-item.active { border-color: var(--primary); background: #f0fdfa; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; background: #e2e8f0; }
+    .badge.warn { background: #fef3c7; color: var(--warn); }
+    .badge.danger { background: #fee2e2; color: var(--danger); }
+    pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px; overflow: auto; font-size: 12px; max-height: 260px; }
+    .hidden { display: none; }
+    .slice-box { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+    #sliceImg { border: 2px solid var(--primary); border-radius: 8px; cursor: crosshair; width: 256px; height: 256px; image-rendering: pixelated; background: #000; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { border-bottom: 1px solid var(--border); padding: 8px; text-align: left; }
+    .modal-bg {
+      position: fixed; inset: 0; background: rgba(15,23,42,.6); display: flex;
+      align-items: center; justify-content: center; z-index: 50;
+    }
+    .modal { background: #fff; padding: 20px; border-radius: 10px; max-width: 520px; width: 92%; }
+  </style>
+</head>
+<body>
+  <div class="disclaimer">
+    <div><strong>非诊断科研声明：</strong>本工具仅用于医学影像科研定量分析与统计学辅助，不提供任何临床诊断、良恶性定性或治疗建议；学术结论由研究者自负。</div>
+    <div>
+      当前角色：
+      <select id="roleSelect" class="role-select">
+        <option value="PI">主研究者 (PI)</option>
+        <option value="ASSISTANT">科研助理 (ASSISTANT)</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="layout">
+    <aside>
+      <h3 style="margin-top:0">研究队列 (Cohorts)</h3>
+      <div class="row">
+        <input id="newCohortName" placeholder="新队列名称" style="width:100%" />
+        <button onclick="createCohort()" style="width:100%">+ 新建研究队列</button>
+      </div>
+      <div id="cohortList"></div>
+    </aside>
+
+    <main>
+      <div class="tabs">
+        <button class="tab active" onclick="showTab('m1', this)">M1 队列与批次</button>
+        <button class="tab" onclick="showTab('m2', this)">M2 脱敏与质控</button>
+        <button class="tab" onclick="showTab('m3', this)">M3 意图与模型调度</button>
+        <button class="tab" onclick="showTab('m4', this)">M4 站内 ROI 修订</button>
+        <button class="tab" onclick="showTab('m5', this)">M5 统计与反迎合讨论</button>
+        <button class="tab" onclick="showTab('m6', this)">M6 审计包导出</button>
+      </div>
+
+      <div id="statusBar" class="card" style="padding:10px 14px;font-size:13px">请选择或新建研究队列。</div>
+
+      <!-- M1 -->
+      <section id="tab-m1" class="card">
+        <h3>M1. 分批导入 DICOM 与临床 CSV</h3>
+        <div class="row">
+          <input id="batchDir" placeholder="本地 DICOM 目录绝对路径" style="flex:1" />
+          <input id="csvPath" placeholder="临床 CSV 路径 (可选)" style="flex:1" />
+          <input id="groupCol" placeholder="分组列名 (如 Group)" style="width:150px" />
+        </div>
+        <div class="row">
+          <button onclick="ingestBatch()">导入新批次并执行 QC</button>
+          <button class="secondary" onclick="recoverTasks()">断点续传检测</button>
+          <button onclick="mergeCohort()">合并全队列进入统计</button>
+        </div>
+        <div id="batchList"></div>
+      </section>
+
+      <!-- M2 -->
+      <section id="tab-m2" class="card hidden">
+        <h3>M2. 深度脱敏与质控中心 (HITL-1)</h3>
+        <div class="row">
+          <input id="qcBatchId" placeholder="批次 ID (BAT_...)" />
+          <select id="qcAction">
+            <option value="recheck">重新确定性复检</option>
+            <option value="exclude_duplicates">PI 确认剔除跨批次重复患者</option>
+            <option value="override_batch_effect">PI 批准高风险 Batch Effect 例外</option>
+          </select>
+          <input id="qcReason" placeholder="若例外放行必填科研理由" style="flex:1" />
+          <button onclick="confirmQC()">PI 确认放行 (HITL-1)</button>
+        </div>
+        <pre id="qcOutput">暂无质控输出</pre>
+      </section>
+
+      <!-- M3 -->
+      <section id="tab-m3" class="card hidden">
+        <h3>M3. 科研意图与模型调度台 (HITL-2 · 8GB 显存隔离)</h3>
+        <div class="row">
+          <textarea id="researchIntent" rows="2" style="width:100%" placeholder="例如：比较 A 组与 B 组肺结节的体积、最大径与纹理组学特征差异"></textarea>
+        </div>
+        <div class="row">
+          <button onclick="generatePlan()">生成结构化分析计划</button>
+          <input id="execBatchId" placeholder="执行批次 ID" />
+          <button onclick="executeImaging()">PI 确认模型并启动串行推理</button>
+        </div>
+        <div id="modelCheckboxes" class="row"></div>
+        <pre id="planOutput">暂无分析计划</pre>
+      </section>
+
+      <!-- M4 -->
+      <section id="tab-m4" class="card hidden">
+        <h3>M4. 站内病灶 ROI 审核、单点补漏与局部特征重算</h3>
+        <div class="slice-box">
+          <div>
+            <img id="sliceImg" alt="点击病灶中心获取种子坐标" onclick="pickSeed(event)" />
+            <div class="row" style="margin-top:8px">
+              <input id="refPseudoId" placeholder="病例 pseudo_id" style="width:130px" />
+              <input id="refBatchId" placeholder="batch_id" style="width:110px" />
+              <input id="refSliceZ" type="number" value="12" style="width:65px" />
+              <button class="secondary" onclick="loadSlice()">刷新切片</button>
+            </div>
+          </div>
+          <div style="flex:1">
+            <div class="row">
+              <label>种子 (x,y,z): <input id="seedXYZ" value="14,16,12" style="width:110px" /></label>
+              <label>HU 区间: <input id="huMin" type="number" value="-300" style="width:75px" /> ~ <input id="huMax" type="number" value="200" style="width:75px" /></label>
+              <label>形态微调(mm): <input id="morphDelta" type="number" step="0.5" value="0" style="width:65px" /></label>
+              <select id="lobeOverride">
+                <option value="">肺叶(自动)</option>
+                <option value="RUL">RUL 右上叶</option>
+                <option value="RML">RML 右中叶</option>
+                <option value="RLL">RLL 右下叶</option>
+                <option value="LUL">LUL 左上叶</option>
+                <option value="LLL">LLL 左下叶</option>
+              </select>
+            </div>
+            <div class="row">
+              <button onclick="refineROI()">执行站内单点补漏 (&lt;1s)</button>
+              <button onclick="approveAndExtract()">PI 签批批次 ROI 并提取组学特征</button>
+            </div>
+            <div id="roiTable"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- M5 -->
+      <section id="tab-m5" class="card hidden">
+        <h3>M5. 确定性统计、期刊级出图与反迎合讨论台 (chat_explain)</h3>
+        <div class="row">
+          <select id="dpiSelect"><option value="300">300 dpi</option><option value="600">600 dpi</option></select>
+          <button onclick="runStats()">运行确定性统计与出图</button>
+          <input id="incQuery" placeholder="追问增量重算，如：剔除层厚 > 2mm 的病例" style="flex:1" />
+          <button class="secondary" onclick="runIncremental()">命中缓存秒级重算</button>
+        </div>
+        <pre id="statsSummary">暂无统计结果</pre>
+        <div id="figuresBox" class="row"></div>
+        <hr />
+        <h4>独立方法学讨论轨 (chat_explain · 反迎合护栏)</h4>
+        <div class="row">
+          <input id="chatQuestion" placeholder="例如：为什么不用 t 检验？能不能把未校正 p<0.05 写进结论？" style="flex:1" />
+          <button onclick="askChatExplain()">发送方法学问题</button>
+          <button class="danger" onclick="openOverrideModal()">PI 发起强制覆盖申请</button>
+        </div>
+        <pre id="chatOutput">等待方法学提问...</pre>
+      </section>
+
+      <!-- M6 -->
+      <section id="tab-m6" class="card hidden">
+        <h3>M6. 可复现科研工程包导出中心 (audit_manifest.json + ZIP)</h3>
+        <div class="row">
+          <button onclick="exportBundle()">PI 签发可复现科研工程包 (.zip)</button>
+          <a id="downloadLink" class="hidden" target="_blank"><button class="secondary">下载 ZIP 归档包</button></a>
+        </div>
+        <pre id="exportOutput">尚未签发导出。</pre>
+      </section>
+    </main>
+  </div>
+
+  <!-- PI Force Override Risk Modal -->
+  <div id="overrideModal" class="modal-bg hidden">
+    <div class="modal">
+      <h3 style="color:var(--danger);margin-top:0">⚠️ 方法学强制覆盖风险提示 (仅 PI)</h3>
+      <p style="font-size:13px">强行覆盖前置统计检验方法或关闭 BH-FDR 校正将增加假阳性风险，系统将在统计表、图表与 audit_manifest.json 中永久写入 <strong>[研究者强制指定]</strong> 标记。</p>
+      <div class="row">
+        <select id="ovTest"><option value="student_t">强制 Student t-test</option><option value="mann_whitney">强制 Mann-Whitney U</option></select>
+        <label style="font-size:13px"><input id="ovDisableFdr" type="checkbox" /> 关闭 BH-FDR</label>
+      </div>
+      <textarea id="ovReason" rows="2" style="width:100%" placeholder="必填：请说明方法学覆盖理由"></textarea>
+      <label style="display:block;margin:10px 0;font-size:13px">
+        <input id="ovConfirm" type="checkbox" /> 本人（PI）已知晓统计学前提风险并强制指定，对学术结论自负全责
+      </label>
+      <div class="row">
+        <button class="danger" onclick="submitForceOverride()">确认强制覆盖重算</button>
+        <button class="secondary" onclick="closeOverrideModal()">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let currentCohortId = null;
+    const role = () => document.getElementById('roleSelect').value;
+    async function api(path, method='GET', body=null) {
+      const opts = { method, headers: { 'Content-Type': 'application/json', 'X-User-Role': role() } };
+      if (body) opts.body = JSON.stringify(body);
+      const r = await fetch(path, opts);
+      return await r.json();
+    }
+    function showTab(id, btn) {
+      document.querySelectorAll('section[id^="tab-"]').forEach(s => s.classList.add('hidden'));
+      document.getElementById('tab-' + id).classList.remove('hidden');
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+    }
+    async function loadCohorts() {
+      const res = await api('/api/cohorts');
+      const box = document.getElementById('cohortList');
+      box.innerHTML = '';
+      (res.cohorts || []).forEach(c => {
+        const div = document.createElement('div');
+        div.className = 'cohort-item' + (c.cohort_id === currentCohortId ? ' active' : '');
+        div.innerHTML = `<strong>${c.name}</strong><br><span class="badge">${c.status}</span> ${c.report_stale ? '<span class="badge warn">STALE</span>' : ''}`;
+        div.onclick = () => selectCohort(c.cohort_id);
+        box.appendChild(div);
+      });
+    }
+    async function selectCohort(cid) {
+      currentCohortId = cid;
+      await loadCohorts();
+      const d = await api(`/api/cohorts/${cid}`);
+      document.getElementById('statusBar').innerHTML =
+        `当前队列：<strong>${d.cohort.name}</strong> (${cid}) | 状态：<span class="badge">${d.cohort.status}</span> | 模型锁：<code>${d.cohort.model_version_lock || '未锁定'}</code> | 有效病例：${d.cases.length}`;
+      const bl = document.getElementById('batchList');
+      bl.innerHTML = '<table><tr><th>Batch ID</th><th>状态</th><th>目录</th></tr>' +
+        d.batches.map(b => `<tr><td>${b.batch_id}</td><td>${b.status}</td><td>${b.batch_dir}</td></tr>`).join('') + '</table>';
+      if (d.batches.length) {
+        const lastB = d.batches[d.batches.length - 1].batch_id;
+        document.getElementById('qcBatchId').value = lastB;
+        document.getElementById('execBatchId').value = lastB;
+        document.getElementById('refBatchId').value = lastB;
+      }
+      if (d.cases.length) document.getElementById('refPseudoId').value = d.cases[0].pseudo_id;
+      renderROIs(d.rois || []);
+    }
+    function renderROIs(rois) {
+      const box = document.getElementById('roiTable');
+      if (!rois.length) { box.innerHTML = '<p style="font-size:13px;color:#64748b">暂无候选 ROI</p>'; return; }
+      box.innerHTML = '<table><tr><th>ROI</th><th>状态</th><th>体积(mm3)</th><th>最大径(mm)</th><th>肺叶</th><th>操作</th></tr>' +
+        rois.map(r => `<tr><td>${r.roi_id}</td><td>${r.status}</td><td>${r.volume_mm3}</td><td>${r.max_diameter_mm}</td><td>${r.lobe_label}</td>
+        <td><button onclick="reviewROI('${r.roi_id}','approve')">保留</button> <button class="danger" onclick="reviewROI('${r.roi_id}','reject_fp')">剔除</button></td></tr>`).join('') + '</table>';
+    }
+    async function createCohort() {
+      const name = document.getElementById('newCohortName').value.trim();
+      const res = await api('/api/cohorts', 'POST', { name });
+      if (res.ok) { await selectCohort(res.data.cohort.cohort_id); } else alert(res.message);
+    }
+    async function ingestBatch() {
+      const res = await api(`/api/cohorts/${currentCohortId}/batches/ingest`, 'POST', {
+        batch_dir: document.getElementById('batchDir').value.trim(),
+        csv_path: document.getElementById('csvPath').value.trim() || null,
+        group_col: document.getElementById('groupCol').value.trim() || null
+      });
+      document.getElementById('qcOutput').textContent = JSON.stringify(res, null, 2);
+      await selectCohort(currentCohortId);
+    }
+    async function recoverTasks() {
+      const res = await api(`/api/cohorts/${currentCohortId}/recover`, 'POST');
+      alert(res.message); await selectCohort(currentCohortId);
+    }
+    async function mergeCohort() {
+      const res = await api(`/api/cohorts/${currentCohortId}/merge`, 'POST', {});
+      alert(res.message || JSON.stringify(res)); await selectCohort(currentCohortId);
+    }
+    async function confirmQC() {
+      const bid = document.getElementById('qcBatchId').value.trim();
+      const res = await api(`/api/cohorts/${currentCohortId}/batches/${bid}/qc-confirm`, 'POST', {
+        action_type: document.getElementById('qcAction').value,
+        reason: document.getElementById('qcReason').value.trim()
+      });
+      document.getElementById('qcOutput').textContent = JSON.stringify(res, null, 2);
+      await selectCohort(currentCohortId);
+    }
+    async function generatePlan() {
+      const res = await api(`/api/cohorts/${currentCohortId}/plan`, 'POST', {
+        research_intent: document.getElementById('researchIntent').value
+      });
+      document.getElementById('planOutput').textContent = JSON.stringify(res, null, 2);
+      if (res.ok) {
+        const box = document.getElementById('modelCheckboxes');
+        box.innerHTML = (res.data.available_models || []).map(m =>
+          `<label style="font-size:13px"><input type="checkbox" class="modelChk" value="${m.model_id}" checked /> ${m.display_name} (${m.est_vram_gb}GB)</label>`
+        ).join('');
+      }
+    }
+    async function executeImaging() {
+      const bid = document.getElementById('execBatchId').value.trim();
+      const ids = Array.from(document.querySelectorAll('.modelChk:checked')).map(x => x.value);
+      const res = await api(`/api/cohorts/${currentCohortId}/batches/${bid}/imaging-exec`, 'POST', {
+        selected_model_ids: ids.length ? ids : ['totalsegmentator_lung', 'monai_lung_nodule']
+      });
+      document.getElementById('planOutput').textContent = JSON.stringify(res, null, 2);
+      await selectCohort(currentCohortId);
+    }
+    function loadSlice() {
+      const pid = document.getElementById('refPseudoId').value.trim();
+      const z = document.getElementById('refSliceZ').value;
+      document.getElementById('sliceImg').src = `/api/cohorts/${currentCohortId}/cases/${pid}/slice?slice_z=${z}&t=${Date.now()}`;
+    }
+    function pickSeed(ev) {
+      const rect = ev.target.getBoundingClientRect();
+      const x = Math.round(((ev.clientX - rect.left) / rect.width) * 31);
+      const y = Math.round(((ev.clientY - rect.top) / rect.height) * 31);
+      const z = parseInt(document.getElementById('refSliceZ').value || '12', 10);
+      document.getElementById('seedXYZ').value = `${x},${y},${z}`;
+    }
+    async function refineROI() {
+      const pid = document.getElementById('refPseudoId').value.trim();
+      const bid = document.getElementById('refBatchId').value.trim();
+      const xyz = document.getElementById('seedXYZ').value.split(',').map(n => parseInt(n.trim(), 10));
+      const res = await api(`/api/cohorts/${currentCohortId}/cases/${pid}/roi-refine`, 'POST', {
+        batch_id: bid, seed_xyz: xyz,
+        hu_range: [parseFloat(document.getElementById('huMin').value), parseFloat(document.getElementById('huMax').value)],
+        morph_delta_mm: parseFloat(document.getElementById('morphDelta').value),
+        lobe_override: document.getElementById('lobeOverride').value || null
+      });
+      alert(res.message); await selectCohort(currentCohortId); loadSlice();
+    }
+    async function reviewROI(rid, action) {
+      await api(`/api/cohorts/${currentCohortId}/rois/${rid}/review`, 'POST', { action });
+      await selectCohort(currentCohortId);
+    }
+    async function approveAndExtract() {
+      const bid = document.getElementById('refBatchId').value.trim();
+      const res = await api(`/api/cohorts/${currentCohortId}/batches/${bid}/approve-and-extract`, 'POST');
+      alert(res.message || JSON.stringify(res)); await selectCohort(currentCohortId);
+    }
+    async function runStats(forceOverride=null) {
+      const res = await api(`/api/cohorts/${currentCohortId}/stats`, 'POST', {
+        dpi: parseInt(document.getElementById('dpiSelect').value, 10),
+        force_override: forceOverride
+      });
+      document.getElementById('statsSummary').textContent = res.ok ? res.data.summary_text : JSON.stringify(res, null, 2);
+      const fb = document.getElementById('figuresBox');
+      fb.innerHTML = '';
+      if (res.ok && res.data.figure_paths) {
+        res.data.figure_paths.forEach(p => {
+          const fname = p.split('/').pop();
+          fb.innerHTML += `<img src="/api/cohorts/${currentCohortId}/figures/${fname}?t=${Date.now()}" style="max-width:360px;border:1px solid #cbd5e1;border-radius:8px" />`;
+        });
+      }
+      await selectCohort(currentCohortId);
+    }
+    async function runIncremental() {
+      const res = await api(`/api/cohorts/${currentCohortId}/incremental-recompute`, 'POST', {
+        query: document.getElementById('incQuery').value,
+        dpi: parseInt(document.getElementById('dpiSelect').value, 10)
+      });
+      document.getElementById('statsSummary').textContent = res.ok ? res.data.summary_text : JSON.stringify(res, null, 2);
+    }
+    async function askChatExplain() {
+      const res = await api(`/api/cohorts/${currentCohortId}/chat-explain`, 'POST', {
+        question: document.getElementById('chatQuestion').value
+      });
+      document.getElementById('chatOutput').textContent = res.ok ? res.data.reply : JSON.stringify(res, null, 2);
+    }
+    function openOverrideModal() { document.getElementById('overrideModal').classList.remove('hidden'); }
+    function closeOverrideModal() { document.getElementById('overrideModal').classList.add('hidden'); }
+    async function submitForceOverride() {
+      await runStats({
+        enabled: true,
+        forced_test: document.getElementById('ovTest').value,
+        disable_fdr: document.getElementById('ovDisableFdr').checked,
+        reason: document.getElementById('ovReason').value.trim(),
+        confirmed_by_pi: document.getElementById('ovConfirm').checked
+      });
+      closeOverrideModal();
+    }
+    async function exportBundle() {
+      const res = await api(`/api/cohorts/${currentCohortId}/export`, 'POST');
+      document.getElementById('exportOutput').textContent = JSON.stringify(res, null, 2);
+      if (res.ok) {
+        const a = document.getElementById('downloadLink');
+        a.href = `/api/cohorts/${currentCohortId}/export/download`;
+        a.classList.remove('hidden');
+      }
+    }
+    loadCohorts();
+  </script>
+</body>
+</html>
