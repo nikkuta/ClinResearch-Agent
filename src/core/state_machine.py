@@ -92,12 +92,17 @@ class CohortStateMachine:
                 error_code=ErrorCode.ERR_EMPTY_INPUT,
                 message=f"研究队列不存在: {cohort_id}",
             )
+        meta = cohort.get("metadata", {})
+        eff_csv = csv_path or meta.get("cohort_csv_path")
+        eff_pid_col = patient_id_col or meta.get("cohort_patient_id_col") or "PatientID"
+        eff_group_col = group_col if group_col is not None else meta.get("cohort_group_col")
+
         role_val = UserRole(role)
         batch = self.store.create_batch(
             cohort_id=cohort_id,
             batch_dir=str(batch_dir),
-            csv_path=str(csv_path) if csv_path else None,
-            group_col=group_col,
+            csv_path=str(eff_csv) if eff_csv else None,
+            group_col=eff_group_col,
             status=BatchStatus.QC_RUNNING.value,
             created_by_role=role_val.value,
         )
@@ -108,7 +113,7 @@ class CohortStateMachine:
             operator_role=role_val.value,
             cohort_id=cohort_id,
             batch_id=batch_id,
-            payload={"csv_provided": csv_path is not None},
+            payload={"csv_provided": eff_csv is not None},
         )
 
         existing_hashes = self.store.get_existing_patient_hashes(cohort_id, exclude_batch_id=batch_id)
@@ -117,9 +122,9 @@ class CohortStateMachine:
         qc_res = run_dicom_qc(
             batch_dir=batch_dir,
             output_dir=out_dir,
-            csv_path=csv_path,
-            patient_id_col=patient_id_col,
-            group_col=group_col,
+            csv_path=eff_csv,
+            patient_id_col=eff_pid_col,
+            group_col=eff_group_col,
             existing_patient_hashes=existing_hashes,
             qc_rules=qc_rules,
         )

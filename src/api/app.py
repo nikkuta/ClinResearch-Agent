@@ -1,4 +1,4 @@
-"""FastAPI backend exposing M1-M6 endpoints, RBAC enforcement, 2D slice preview, and static Web UI."""
+"""FastAPI backend exposing M1-M6 endpoints, async job queue, synchronized viewer APIs, RBAC, and 3-pane Web UI."""
 
 from __future__ import annotations
 
@@ -30,9 +30,13 @@ from src.core.contracts import (
     UserRole,
 )
 from src.core.gpu_mutex import GPUMutex
+from src.core.job_manager import JobManager
+from src.core.security import PrivacyMode, get_privacy_mode
 from src.core.state_machine import CohortStateMachine
 from src.tools.imaging_runner import (
+    assess_image_quality,
     dicom_series_to_nifti,
+    get_nifti_slice_count,
     load_model_registry,
     render_slice_preview_png,
     run_imaging_pipeline_for_case,
@@ -51,6 +55,12 @@ class CreateCohortReq(BaseModel):
     description: str = ""
 
 
+class CohortCSVReq(BaseModel):
+    csv_path: str
+    patient_id_col: str = "PatientID"
+    group_col: str | None = None
+
+
 class IngestBatchReq(BaseModel):
     batch_dir: str
     csv_path: str | None = None
@@ -60,7 +70,7 @@ class IngestBatchReq(BaseModel):
 
 
 class QCConfirmReq(BaseModel):
-    action_type: str = "recheck"  # recheck | override_batch_effect | exclude_duplicates
+    action_type: str = "recheck"
     reason: str = ""
     qc_rules: QCRules | None = None
 
@@ -82,11 +92,13 @@ class ImagingExecReq(BaseModel):
     selected_model_ids: list[str] = Field(default_factory=lambda: ["totalsegmentator_lung", "monai_lung_nodule"])
     external_mask_dir: str | None = None
     resume_only: bool = False
+    cleanup_intermediate_dicoms: bool = False
 
 
 class ROIReviewReq(BaseModel):
-    action: str  # approve | reject_fp | draft_review
+    action: str  # approve | reject_fp | draft_review | set_target
     lobe_override: str | None = None
+    is_target_nodule: bool | None = None
 
 
 class ROIRefineReq(BaseModel):
@@ -99,7 +111,9 @@ class ROIRefineReq(BaseModel):
 
 
 class StatsReq(BaseModel):
-    group_col: str = "clinical_group"
+    group_col: str | None = "clinical_group"
+    analysis_mode: str = "group_compare"  # descriptive | group_compare
+    target_nodule_policy: str = "user_selected"  # user_selected | largest_volume
     filters: dict[str, Any] = Field(default_factory=dict)
     force_override: ForceOverrideRequest | None = None
     min_group_size: int = 5
@@ -108,13 +122,16 @@ class StatsReq(BaseModel):
 
 class IncrementalRecomputeReq(BaseModel):
     query: str
-    group_col: str = "clinical_group"
+    group_col: str | None = "clinical_group"
+    analysis_mode: str = "group_compare"
+    target_nodule_policy: str = "user_selected"
     min_group_size: int = 5
     dpi: int = 300
 
 
 class ChatExplainReq(BaseModel):
     question: str
+    viewer_context: dict[str, Any] | None = None
 
 
 def _parse_role(x_user_role: str | None) -> UserRole:
@@ -124,19 +141,148 @@ def _parse_role(x_user_role: str | None) -> UserRole:
         raise HTTPException(status_code=400, detail="Invalid X-User-Role header; expected PI or ASSISTANT.")
 
 
-def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None = None) -> FastAPI:
+def create_app(
+    work_dir: str | Path | None = None,
+    *,
+    offline_llm: bool | None = None,
+    privacy_mode: PrivacyMode | str | None = None,
+) -> FastAPI:
     base_work = Path(work_dir or os.environ.get("CLINRESEARCH_WORK_DIR", REPO_ROOT / ".work"))
     store = CacheStore(base_work)
     sm = CohortStateMachine(store)
     gpu_mutex = GPUMutex(lock_file=base_work / "gpu.lock")
+    job_manager = JobManager()
+    eff_privacy = get_privacy_mode(privacy_mode)
     use_offline = offline_llm if offline_llm is not None else (os.environ.get("CLINRESEARCH_OFFLINE_LLM", "0") == "1")
-    llm_client = LLMClient(gpu_mutex=gpu_mutex, offline_mode=use_offline)
+    llm_client = LLMClient(gpu_mutex=gpu_mutex, offline_mode=use_offline, privacy_mode=eff_privacy)
 
-    app = FastAPI(title="ClinResearch Agent", version="0.1.0")
+    app = FastAPI(title="ClinResearch Agent", version="1.1.0")
     app.state.store = store
     app.state.sm = sm
     app.state.gpu_mutex = gpu_mutex
+    app.state.job_manager = job_manager
     app.state.work_dir = base_work
+
+    def _run_batch_imaging_core(
+        cohort_id: str,
+        batch_id: str,
+        req: ImagingExecReq,
+        role: UserRole,
+        job_id: str | None = None,
+    ) -> dict[str, Any]:
+        store.update_batch(batch_id, status=BatchStatus.IMAGING_RUNNING.value, resumed_from_checkpoint=req.resume_only)
+        store.update_cohort(cohort_id, status=CohortStatus.IMAGING_EXEC.value)
+        cases = store.list_cases(cohort_id, batch_id=batch_id, active_only=True)
+        store.record_event(
+            event_name="imaging_started",
+            operator_role=role.value,
+            cohort_id=cohort_id,
+            batch_id=batch_id,
+            payload={"selected_models": req.selected_model_ids, "case_count": len(cases), "resumed": req.resume_only},
+        )
+
+        completed = 0
+        failed_cases: list[dict[str, Any]] = []
+        cancelled = False
+
+        for c in cases:
+            if job_id and job_manager.is_cancelled(job_id):
+                cancelled = True
+                break
+
+            pid = c["pseudo_id"]
+            if req.resume_only and c["imaging_status"] in (
+                CaseImagingStatus.IMAGING_DONE.value,
+                CaseImagingStatus.FEATURE_CACHED.value,
+            ):
+                completed += 1
+                if job_id:
+                    job_manager.update(job_id, completed=completed, current_pseudo_id=pid, step_msg=f"{pid} 已命中断点缓存跳过")
+                continue
+
+            if job_id:
+                job_manager.update(job_id, current_pseudo_id=pid, step_msg=f"正在执行 {pid} DICOM→NIfTI 与显存隔离推理")
+
+            store.update_case_status(cohort_id, batch_id, pid, imaging_status=CaseImagingStatus.IMAGING_RUNNING.value)
+            case_work = base_work / "batches" / cohort_id / batch_id / "imaging" / pid
+            nifti_path = Path(c["nifti_path"]) if c.get("nifti_path") else case_work / f"{pid}.nii.gz"
+            if not nifti_path.exists():
+                dicom_series_to_nifti(
+                    c["desensitized_dir"],
+                    nifti_path,
+                    cleanup_intermediate_dicoms=req.cleanup_intermediate_dicoms,
+                )
+            store.update_case_status(cohort_id, batch_id, pid, nifti_path=str(nifti_path))
+
+            ext_mask: Path | None = None
+            if req.external_mask_dir:
+                cand_ext = Path(req.external_mask_dir) / f"{pid}.nii.gz"
+                if cand_ext.exists():
+                    ext_mask = cand_ext
+
+            res = run_imaging_pipeline_for_case(
+                pseudo_id=pid,
+                nifti_path=nifti_path,
+                output_dir=case_work / "rois",
+                model_ids=req.selected_model_ids,
+                gpu_mutex=gpu_mutex,
+                external_mask_path=ext_mask,
+            )
+
+            if res.ok:
+                cands = res.data.get("roi_candidates", [])
+                for idx, cand in enumerate(cands):
+                    store.upsert_roi(
+                        roi_id=cand["roi_id"],
+                        cohort_id=cohort_id,
+                        batch_id=batch_id,
+                        pseudo_id=pid,
+                        status=ROIStatus.PENDING.value,
+                        source=cand["source"],
+                        mask_path=cand["mask_path"],
+                        roi_mask_hash=cand["roi_mask_hash"],
+                        bbox=cand["bbox"],
+                        volume_mm3=cand["volume_mm3"],
+                        max_diameter_mm=cand["max_diameter_mm"],
+                        mean_hu=cand["mean_hu"],
+                        lobe_label=cand["lobe_label"],
+                        is_target_nodule=(idx == 0),
+                        qa_flags=cand.get("qa_flags", []),
+                        preview_png=cand.get("preview_png"),
+                    )
+                store.update_case_status(
+                    cohort_id, batch_id, pid, imaging_status=CaseImagingStatus.IMAGING_DONE.value, error_code=None, error_message=None
+                )
+                completed += 1
+            else:
+                store.update_case_status(
+                    cohort_id,
+                    batch_id,
+                    pid,
+                    imaging_status=CaseImagingStatus.FAILED.value,
+                    error_code=res.error_code.value if res.error_code else None,
+                    error_message=res.message,
+                )
+                failed_cases.append({"pseudo_id": pid, "error_code": res.error_code, "message": res.message})
+
+            if job_id:
+                job_manager.update(job_id, completed=completed, failed=len(failed_cases), current_pseudo_id=pid)
+
+        if cancelled:
+            store.update_batch(batch_id, status=BatchStatus.INTERRUPTED.value)
+            return ToolResult(
+                ok=True,
+                message=f"任务已安全取消：已完成 {completed} 例缓存已保留，可随时断点续传。",
+                data={"completed_cases": completed, "failed_cases": failed_cases, "cancelled": True},
+            ).model_dump()
+
+        store.update_batch(batch_id, status=BatchStatus.ROI_REVIEW.value)
+        store.update_cohort(cohort_id, status=CohortStatus.ROI_REVIEW.value)
+        return ToolResult(
+            ok=True,
+            message=f"批次影像推理完成：成功 {completed} 例，失败/空Mask {len(failed_cases)} 例，已进入 M4 站内 ROI 审核。",
+            data={"completed_cases": completed, "failed_cases": failed_cases, "rois": store.list_rois(cohort_id, batch_id=batch_id)},
+        ).model_dump()
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
@@ -149,6 +295,8 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
     def health() -> dict[str, Any]:
         return {
             "ok": True,
+            "version": "1.1.0",
+            "privacy_mode": eff_privacy.value,
             "disclaimer": NON_DIAGNOSTIC_DISCLAIMER,
             "gpu_active_jobs": gpu_mutex.active_count(),
             "llm_profile": llm_client.profile_name,
@@ -164,6 +312,15 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
     def create_cohort(req: CreateCohortReq, x_user_role: str | None = Header(default="PI")) -> dict[str, Any]:
         role = _parse_role(x_user_role)
         return sm.create_cohort(name=req.name, description=req.description, role=role).model_dump()
+
+    @app.post("/api/cohorts/{cohort_id}/clinical-csv")
+    def attach_cohort_csv(cohort_id: str, req: CohortCSVReq) -> dict[str, Any]:
+        if not store.get_cohort(cohort_id):
+            raise HTTPException(status_code=404, detail="Cohort not found")
+        updated = store.set_cohort_clinical_csv(
+            cohort_id, csv_path=req.csv_path, patient_id_col=req.patient_id_col, group_col=req.group_col
+        )
+        return ToolResult(ok=True, message="已绑定 Cohort 级统一临床基线表（多批次自动对齐）。", data={"cohort": updated}).model_dump()
 
     @app.get("/api/cohorts")
     def list_cohorts() -> dict[str, Any]:
@@ -181,6 +338,7 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
             "cases": store.list_cases(cohort_id, active_only=False),
             "rois": store.list_rois(cohort_id),
             "latest_stats": store.get_latest_stats_run(cohort_id),
+            "jobs": job_manager.list_jobs(cohort_id),
         }
 
     @app.post("/api/cohorts/{cohort_id}/batches/ingest")
@@ -251,7 +409,7 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
             raise HTTPException(status_code=404, detail="Batch not found")
         return explain_qc_result(qc_result=batch["qc_result"], llm_client=llm_client).model_dump()
 
-    # --- M3: Research Intent & GPU-Isolated Imaging Exec ---
+    # --- M3: Research Intent & Sync/Async GPU-Isolated Imaging Exec ---
     @app.post("/api/cohorts/{cohort_id}/plan")
     def plan_research(cohort_id: str, req: PlanReq, x_user_role: str | None = Header(default="PI")) -> dict[str, Any]:
         role = _parse_role(x_user_role)
@@ -262,18 +420,12 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
         profile = {"cohort_id": cohort_id, "clean_count": len(cases)}
         res = generate_analysis_plan(research_intent=req.research_intent, cohort_profile=profile, llm_client=llm_client)
         if res.ok:
-            store.update_cohort(
-                cohort_id,
-                metadata_patch={"llm_model_name": res.data["plan"]["llm_model_name"]},
-            )
+            store.update_cohort(cohort_id, metadata_patch={"llm_model_name": res.data["plan"]["llm_model_name"]})
             store.record_event(
                 event_name="plan_generated",
                 operator_role=role.value,
                 cohort_id=cohort_id,
-                payload={
-                    "llm_model": res.data["plan"]["llm_model_name"],
-                    "recommended_models": res.data["plan"]["recommended_models"],
-                },
+                payload={"llm_model": res.data["plan"]["llm_model_name"], "recommended_models": res.data["plan"]["recommended_models"]},
             )
         else:
             store.record_event(
@@ -284,14 +436,7 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
             )
         return res.model_dump()
 
-    @app.post("/api/cohorts/{cohort_id}/batches/{batch_id}/imaging-exec")
-    def execute_imaging(
-        cohort_id: str,
-        batch_id: str,
-        req: ImagingExecReq,
-        x_user_role: str | None = Header(default="PI"),
-    ) -> dict[str, Any]:
-        role = _parse_role(x_user_role)
+    def _validate_imaging_gate(cohort_id: str, batch_id: str, req: ImagingExecReq, role: UserRole) -> ToolResult | None:
         if role != UserRole.PI:
             store.record_event(
                 event_name="permission_denied",
@@ -308,126 +453,99 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
                     message="仅主研究者（PI）可确认分析计划并启动 GPU 影像推理（HITL-2）。",
                 ).model_dump(),
             )
-
         batch = store.get_batch(batch_id)
         if not batch or batch["cohort_id"] != cohort_id:
             raise HTTPException(status_code=404, detail="Batch not found")
         if batch["status"] == BatchStatus.QC_BLOCKED.value:
-            return ToolResult(
-                ok=False,
-                error_code=ErrorCode.ERR_BATCH_EFFECT_HIGH,
-                message="该批次质控未通过，禁止启动下游影像推理。",
-            ).model_dump()
-
+            return ToolResult(ok=False, error_code=ErrorCode.ERR_BATCH_EFFECT_HIGH, message="该批次质控未通过，禁止启动下游影像推理。")
         registry = load_model_registry()
         primary_model = "monai_lung_nodule" if "monai_lung_nodule" in req.selected_model_ids else req.selected_model_ids[0]
         version = registry.get(primary_model, {}).get("version", "1.0.0")
         lock_res = sm.lock_model_version(cohort_id=cohort_id, model_version_lock=f"{primary_model}@{version}", role=role)
-        if not lock_res.ok:
-            return lock_res.model_dump()
+        return None if lock_res.ok else lock_res
 
-        store.update_batch(batch_id, status=BatchStatus.IMAGING_RUNNING.value, resumed_from_checkpoint=req.resume_only)
-        store.update_cohort(cohort_id, status=CohortStatus.IMAGING_EXEC.value)
-        cases = store.list_cases(cohort_id, batch_id=batch_id, active_only=True)
-        store.record_event(
-            event_name="imaging_started",
-            operator_role=role.value,
-            cohort_id=cohort_id,
-            batch_id=batch_id,
-            payload={"selected_models": req.selected_model_ids, "case_count": len(cases), "resumed": req.resume_only},
-        )
+    @app.post("/api/cohorts/{cohort_id}/batches/{batch_id}/imaging-exec")
+    def execute_imaging(
+        cohort_id: str, batch_id: str, req: ImagingExecReq, x_user_role: str | None = Header(default="PI")
+    ) -> dict[str, Any]:
+        role = _parse_role(x_user_role)
+        err = _validate_imaging_gate(cohort_id, batch_id, req, role)
+        if err:
+            return err.model_dump()
+        return _run_batch_imaging_core(cohort_id, batch_id, req, role)
 
-        completed = 0
-        failed_cases: list[dict[str, Any]] = []
-        for c in cases:
-            if req.resume_only and c["imaging_status"] in (
-                CaseImagingStatus.IMAGING_DONE.value,
-                CaseImagingStatus.FEATURE_CACHED.value,
-            ):
-                completed += 1
-                continue
+    @app.post("/api/cohorts/{cohort_id}/batches/{batch_id}/imaging-exec-async")
+    def execute_imaging_async(
+        cohort_id: str, batch_id: str, req: ImagingExecReq, x_user_role: str | None = Header(default="PI")
+    ) -> dict[str, Any]:
+        role = _parse_role(x_user_role)
+        err = _validate_imaging_gate(cohort_id, batch_id, req, role)
+        if err:
+            return err.model_dump()
+        total = len(store.list_cases(cohort_id, batch_id=batch_id, active_only=True))
+        job_id = job_manager.create_job(cohort_id=cohort_id, batch_id=batch_id, total=total)
+        job_manager.start_async(job_id, lambda jid: _run_batch_imaging_core(cohort_id, batch_id, req, role, job_id=jid))
+        return ToolResult(ok=True, message=f"已提交后台异步影像任务 {job_id}（共 {total} 例）。", data={"job_id": job_id, "job": job_manager.get_job(job_id)}).model_dump()
 
-            pid = c["pseudo_id"]
-            store.update_case_status(cohort_id, batch_id, pid, imaging_status=CaseImagingStatus.IMAGING_RUNNING.value)
-            case_work = base_work / "batches" / cohort_id / batch_id / "imaging" / pid
-            nifti_path = Path(c["nifti_path"]) if c.get("nifti_path") else case_work / f"{pid}.nii.gz"
-            if not nifti_path.exists():
-                dicom_series_to_nifti(c["desensitized_dir"], nifti_path)
-            store.update_case_status(cohort_id, batch_id, pid, nifti_path=str(nifti_path))
+    @app.get("/api/jobs/{job_id}")
+    def get_job_status(job_id: str) -> dict[str, Any]:
+        job = job_manager.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return {"ok": True, "job": job}
 
-            ext_mask: Path | None = None
-            if req.external_mask_dir:
-                cand_ext = Path(req.external_mask_dir) / f"{pid}.nii.gz"
-                if cand_ext.exists():
-                    ext_mask = cand_ext
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str) -> dict[str, Any]:
+        if not job_manager.request_cancel(job_id):
+            raise HTTPException(status_code=404, detail="Job not found")
+        return {"ok": True, "message": "已发出安全取消指令，将在当前病例完成后停止并保留已完成缓存。"}
 
-            res = run_imaging_pipeline_for_case(
-                pseudo_id=pid,
-                nifti_path=nifti_path,
-                output_dir=case_work / "rois",
-                model_ids=req.selected_model_ids,
-                gpu_mutex=gpu_mutex,
-                external_mask_path=ext_mask,
-            )
-
-            if res.ok:
-                for cand in res.data.get("roi_candidates", []):
-                    store.upsert_roi(
-                        roi_id=cand["roi_id"],
-                        cohort_id=cohort_id,
-                        batch_id=batch_id,
-                        pseudo_id=pid,
-                        status=ROIStatus.PENDING.value,
-                        source=cand["source"],
-                        mask_path=cand["mask_path"],
-                        roi_mask_hash=cand["roi_mask_hash"],
-                        bbox=cand["bbox"],
-                        volume_mm3=cand["volume_mm3"],
-                        max_diameter_mm=cand["max_diameter_mm"],
-                        mean_hu=cand["mean_hu"],
-                        lobe_label=cand["lobe_label"],
-                        qa_flags=cand.get("qa_flags", []),
-                        preview_png=cand.get("preview_png"),
-                    )
-                store.update_case_status(cohort_id, batch_id, pid, imaging_status=CaseImagingStatus.IMAGING_DONE.value, error_code=None, error_message=None)
-                completed += 1
-            else:
-                store.update_case_status(
-                    cohort_id,
-                    batch_id,
-                    pid,
-                    imaging_status=CaseImagingStatus.FAILED.value,
-                    error_code=res.error_code.value if res.error_code else None,
-                    error_message=res.message,
-                )
-                failed_cases.append({"pseudo_id": pid, "error_code": res.error_code, "message": res.message})
-
-        store.update_batch(batch_id, status=BatchStatus.ROI_REVIEW.value)
-        store.update_cohort(cohort_id, status=CohortStatus.ROI_REVIEW.value)
-        return ToolResult(
-            ok=True,
-            message=f"批次影像推理完成：成功 {completed} 例，失败/空Mask {len(failed_cases)} 例，已进入 M4 站内 ROI 审核。",
-            data={"completed_cases": completed, "failed_cases": failed_cases, "rois": store.list_rois(cohort_id, batch_id=batch_id)},
-        ).model_dump()
-
-    # --- M4: In-App ROI Review, 2D Slice Viewer & Single-Click Refinement ---
+    # --- M4: Synchronized Viewer, Image Quality QC & ROI Review/Refinement ---
     @app.get("/api/cohorts/{cohort_id}/rois")
     def list_rois(cohort_id: str, batch_id: str | None = None) -> dict[str, Any]:
         return {"ok": True, "rois": store.list_rois(cohort_id, batch_id=batch_id)}
 
-    @app.get("/api/cohorts/{cohort_id}/cases/{pseudo_id}/slice")
-    def get_case_slice_png(cohort_id: str, pseudo_id: str, slice_z: int | None = None, roi_id: str | None = None) -> FileResponse:
+    @app.get("/api/cohorts/{cohort_id}/cases/{pseudo_id}/quality")
+    def get_case_image_quality(cohort_id: str, pseudo_id: str) -> dict[str, Any]:
         cases = [c for c in store.list_cases(cohort_id, active_only=False) if c["pseudo_id"] == pseudo_id]
         if not cases or not cases[0].get("nifti_path"):
             raise HTTPException(status_code=404, detail="Case NIfTI not found")
+        return {"ok": True, "quality": assess_image_quality(cases[0]["nifti_path"])}
+
+    @app.get("/api/cohorts/{cohort_id}/cases/{pseudo_id}/slice")
+    def get_case_slice_png(
+        cohort_id: str,
+        pseudo_id: str,
+        slice_z: int | None = None,
+        roi_id: str | None = None,
+        window_width: float = 1500.0,
+        window_level: float = -600.0,
+        show_mask: bool = True,
+        mask_alpha: float = 0.55,
+    ) -> FileResponse:
+        cases = [c for c in store.list_cases(cohort_id, active_only=False) if c["pseudo_id"] == pseudo_id]
+        if not cases or not cases[0].get("nifti_path"):
+            raise HTTPException(status_code=404, detail="Case NIfTI not found")
+        nifti_p = cases[0]["nifti_path"]
         mask_path = None
         if roi_id:
             r = store.get_roi(roi_id)
             if r:
                 mask_path = r["mask_path"]
-        out_png = base_work / "previews" / cohort_id / f"{pseudo_id}_z{slice_z or 'mid'}_{roi_id or 'none'}.png"
-        render_slice_preview_png(cases[0]["nifti_path"], mask_path, out_png, slice_z=slice_z)
-        return FileResponse(str(out_png), media_type="image/png")
+        nz = get_nifti_slice_count(nifti_p)
+        cache_tag = f"{pseudo_id}_z{slice_z or 'mid'}_{roi_id or 'none'}_w{int(window_width)}_l{int(window_level)}_m{int(show_mask)}"
+        out_png = base_work / "previews" / cohort_id / f"{cache_tag}.png"
+        render_slice_preview_png(
+            nifti_p,
+            mask_path,
+            out_png,
+            slice_z=slice_z,
+            window_width=window_width,
+            window_level=window_level,
+            show_mask=show_mask,
+            mask_alpha=mask_alpha,
+        )
+        return FileResponse(str(out_png), media_type="image/png", headers={"X-Slice-Count": str(nz)})
 
     @app.post("/api/cohorts/{cohort_id}/rois/{roi_id}/review")
     def review_roi(cohort_id: str, roi_id: str, req: ROIReviewReq, x_user_role: str | None = Header(default="PI")) -> dict[str, Any]:
@@ -440,8 +558,14 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
             new_status = ROIStatus.REJECTED_FP.value
         elif req.action == "approve":
             new_status = ROIStatus.APPROVED.value if role == UserRole.PI else ROIStatus.DRAFT_REVIEWED.value
+        elif req.action == "set_target":
+            new_status = roi["status"]
         else:
             new_status = ROIStatus.DRAFT_REVIEWED.value
+
+        is_target = True if req.action == "set_target" else (
+            req.is_target_nodule if req.is_target_nodule is not None else roi.get("is_target_nodule", False)
+        )
 
         updated = store.upsert_roi(
             roi_id=roi["roi_id"],
@@ -458,11 +582,11 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
             mean_hu=roi["mean_hu"],
             lobe_label=req.lobe_override or roi["lobe_label"],
             lobe_override=bool(req.lobe_override) or roi["lobe_override"],
+            is_target_nodule=is_target,
             qa_flags=roi["qa_flags"],
             preview_png=roi["preview_png"],
             reviewed_by_role=role.value,
         )
-        # If all ROIs for this case are now rejected, deactivate case features
         case_rois = store.list_rois(cohort_id, pseudo_id=roi["pseudo_id"])
         if all(r["status"] == ROIStatus.REJECTED_FP.value for r in case_rois):
             store.deactivate_case_features(cohort_id, roi["pseudo_id"])
@@ -473,16 +597,13 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
             operator_role=role.value,
             cohort_id=cohort_id,
             batch_id=roi["batch_id"],
-            payload={"action": req.action, "lobe_override": bool(req.lobe_override)},
+            payload={"action": req.action, "lobe_override": bool(req.lobe_override), "is_target_nodule": is_target},
         )
-        return ToolResult(ok=True, message=f"ROI {roi_id} 状态已更新为 {new_status}。", data={"roi": updated}).model_dump()
+        return ToolResult(ok=True, message=f"ROI {roi_id} 已更新（状态: {new_status}, 靶病灶: {is_target}）。", data={"roi": updated}).model_dump()
 
     @app.post("/api/cohorts/{cohort_id}/cases/{pseudo_id}/roi-refine")
     def refine_case_roi(
-        cohort_id: str,
-        pseudo_id: str,
-        req: ROIRefineReq,
-        x_user_role: str | None = Header(default="PI"),
+        cohort_id: str, pseudo_id: str, req: ROIRefineReq, x_user_role: str | None = Header(default="PI")
     ) -> dict[str, Any]:
         role = _parse_role(x_user_role)
         cases = [c for c in store.list_cases(cohort_id, batch_id=req.batch_id) if c["pseudo_id"] == pseudo_id]
@@ -518,6 +639,7 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
                 mean_hu=d["mean_hu"],
                 lobe_label=d["lobe_label"],
                 lobe_override=d["lobe_override"],
+                is_target_nodule=True,
                 qa_flags=[],
                 preview_png=d["preview_png"],
                 reviewed_by_role=role.value,
@@ -553,8 +675,6 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
                 ).model_dump(),
             )
 
-        # Auto-approve any DRAFT_REVIEWED or PENDING ROIs that weren't rejected? No, require explicit APPROVED
-        # unless user already approved them; enforce M4 rollback gate strictly!
         gate = sm.check_roi_gate_and_rollback(cohort_id=cohort_id, batch_id=batch_id)
         if not gate.ok:
             return gate.model_dump()
@@ -580,6 +700,7 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
                     "manufacturer": c.get("manufacturer", "UNKNOWN"),
                     "slice_thickness_mm": c.get("slice_thickness_mm"),
                     "lobe_label": r.get("lobe_label", "UNKNOWN"),
+                    "is_target_nodule": bool(r.get("is_target_nodule", False)),
                 }
             )
 
@@ -613,7 +734,7 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
             )
         return rad_res.model_dump()
 
-    # --- M5: Deterministic Stats, Plots, Incremental Recompute & Anti-Sycophancy Chat ---
+    # --- M5: Dual-Mode Stats, Plots, Incremental Recompute & Anti-Sycophancy Chat ---
     @app.post("/api/cohorts/{cohort_id}/stats")
     def run_stats(cohort_id: str, req: StatsReq, x_user_role: str | None = Header(default="PI")) -> dict[str, Any]:
         role = _parse_role(x_user_role)
@@ -623,6 +744,8 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
             feature_parquet_path=pq_path,
             output_dir=out_dir,
             group_col=req.group_col,
+            analysis_mode=req.analysis_mode,
+            target_nodule_policy=req.target_nodule_policy,
             filters=req.filters,
             force_override=req.force_override,
             operator_role=role,
@@ -652,6 +775,8 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
                 cohort_id=cohort_id,
                 payload={
                     "ok": True,
+                    "analysis_mode": req.analysis_mode,
+                    "target_nodule_policy": req.target_nodule_policy,
                     "force_override": bool((req.force_override or ForceOverrideRequest()).enabled),
                     "n_features_tested": res.data["n_features_tested"],
                     "n_fdr_significant": res.data["n_fdr_significant"],
@@ -671,6 +796,8 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
             cohort_id,
             StatsReq(
                 group_col=req.group_col,
+                analysis_mode=req.analysis_mode,
+                target_nodule_policy=req.target_nodule_policy,
                 filters=parsed.data["filters"],
                 min_group_size=req.min_group_size,
                 dpi=req.dpi,
@@ -691,6 +818,8 @@ def create_app(work_dir: str | Path | None = None, *, offline_llm: bool | None =
             return ToolResult(ok=False, error_code=ErrorCode.ERR_EMPTY_INPUT, message="请先完成确定性统计分析后再进入方法学讨论。").model_dump()
         res = answer_methodology_question(question=req.question, stats_result=latest["result"], llm_client=llm_client)
         if res.ok:
+            if req.viewer_context:
+                res.data["synced_viewer_context"] = req.viewer_context
             store.record_event(
                 event_name="chat_explain_responded",
                 operator_role=role.value,

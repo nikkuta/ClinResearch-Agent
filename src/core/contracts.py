@@ -77,6 +77,7 @@ class ErrorCode(StrEnum):
     ERR_REPORT_STALE = "ERR_REPORT_STALE"
     ERR_AUDIT_INCOMPLETE = "ERR_AUDIT_INCOMPLETE"
     ERR_PII_LEAK_BLOCKED = "ERR_PII_LEAK_BLOCKED"
+    ERR_PRIVACY_MODE_BLOCKED = "ERR_PRIVACY_MODE_BLOCKED"
 
     # DICOM QC & Alignment
     ERR_EMPTY_INPUT = "ERR_EMPTY_INPUT"
@@ -119,7 +120,7 @@ class QCRules(BaseModel):
     max_slice_thickness_mm: float = 3.0
     min_slices_per_series: int = 10
     batch_effect_thickness_spread_mm: float = 1.5
-    desensitize_salt: str = "clinresearch-local-salt-v1"
+    desensitize_salt: str = ""  # Empty -> auto-resolved via dynamic local secret
     allow_batch_effect_override: bool = False
 
 
@@ -176,6 +177,7 @@ class ROICandidate(BaseModel):
     mean_hu: float
     lobe_label: str = "UNKNOWN"
     lobe_override: bool = False
+    is_target_nodule: bool = False
     qa_flags: list[str] = Field(default_factory=list)
     preview_png: str | None = None
 

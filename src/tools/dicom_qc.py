@@ -20,6 +20,7 @@ from src.core.contracts import (
     QCRules,
     ToolResult,
 )
+from src.core.security import get_or_create_desensitize_salt
 
 # Secondary capture & radiation dose SR SOP Class UIDs (often contain burned-in text)
 _BLOCKED_SOP_CLASSES = {
@@ -163,8 +164,9 @@ def run_dicom_qc(
 
     out_path.mkdir(parents=True, exist_ok=True)
 
+    effective_salt = rules.desensitize_salt.strip() or get_or_create_desensitize_salt()
     for (raw_pid, series_uid), items in series_groups.items():
-        pseudo_id, p_hash = _hash_patient_id(raw_pid, rules.desensitize_salt)
+        pseudo_id, p_hash = _hash_patient_id(raw_pid, effective_salt)
         sample_ds = items[0][1]
         manufacturer = str(getattr(sample_ds, "Manufacturer", "UNKNOWN")).strip() or "UNKNOWN"
         kernel = str(getattr(sample_ds, "ConvolutionKernel", "UNKNOWN")).strip() or "UNKNOWN"

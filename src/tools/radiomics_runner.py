@@ -123,6 +123,7 @@ def _extract_single_roi_features(item: dict[str, Any]) -> tuple[dict[str, Any] |
         "manufacturer": item.get("manufacturer", "UNKNOWN"),
         "slice_thickness_mm": item.get("slice_thickness_mm"),
         "lobe_label": item.get("lobe_label", "UNKNOWN"),
+        "is_target_nodule": bool(item.get("is_target_nodule", False)),
         "active": True,
         "feat_volume_mm3": round(volume_mm3, 4),
         "feat_max_diameter_mm": round(max_diameter_mm, 4),

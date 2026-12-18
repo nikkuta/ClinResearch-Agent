@@ -26,36 +26,112 @@ def load_model_registry(registry_path: Path | str = DEFAULT_REGISTRY_PATH) -> di
     return {m["model_id"]: m for m in raw.get("models", [])}
 
 
-def dicom_series_to_nifti(desensitized_dir: str | Path, output_nifti_path: str | Path) -> Path:
-    """Convert a desensitized DICOM directory to a standard 3D NIfTI (.nii.gz) volume."""
-    dcm_files = sorted(Path(desensitized_dir).glob("*.dcm"))
-    if not dcm_files:
-        raise FileNotFoundError(f"No DICOM slices found in {desensitized_dir}")
+def _try_dcm2niix(desensitized_dir: Path, output_nifti_path: Path) -> bool:
+    import shutil
+    import subprocess
 
-    datasets = [pydicom.dcmread(str(p)) for p in dcm_files]
-    datasets.sort(key=lambda d: float(getattr(d, "InstanceNumber", 0)))
+    exe = shutil.which("dcm2niix")
+    if not exe:
+        return False
+    output_nifti_path.parent.mkdir(parents=True, exist_ok=True)
+    stem = output_nifti_path.name
+    if stem.endswith(".nii.gz"):
+        stem = stem[:-7]
+    elif stem.endswith(".nii"):
+        stem = stem[:-4]
+    proc = subprocess.run(
+        [exe, "-z", "y", "-f", stem, "-o", str(output_nifti_path.parent), str(desensitized_dir)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    return proc.returncode == 0 and output_nifti_path.exists()
 
-    slices = []
-    for ds in datasets:
-        arr = ds.pixel_array.astype(np.float32)
-        slope = float(getattr(ds, "RescaleSlope", 1.0))
-        intercept = float(getattr(ds, "RescaleIntercept", 0.0))
-        slices.append(arr * slope + intercept)
 
-    # Stack to (X, Y, Z)
-    vol_zyx = np.stack(slices, axis=0)
-    vol_xyz = np.transpose(vol_zyx, (2, 1, 0))
+def dicom_series_to_nifti(
+    desensitized_dir: str | Path,
+    output_nifti_path: str | Path,
+    *,
+    cleanup_intermediate_dicoms: bool = False,
+) -> Path:
+    """Convert a desensitized DICOM directory to a standard 3D NIfTI (.nii.gz) volume.
 
-    ps = getattr(datasets[0], "PixelSpacing", [1.0, 1.0])
-    dx = float(ps[0]) if len(ps) >= 1 else 1.0
-    dy = float(ps[1]) if len(ps) >= 2 else 1.0
-    dz = float(getattr(datasets[0], "SliceThickness", 1.0) or 1.0)
-    affine = np.diag([dx, dy, dz, 1.0])
-
+    Tries native `dcm2niix` binary first when available, falling back to deterministic
+    ImagePositionPatient/InstanceNumber stacking. Optionally cleans intermediate desensitized
+    DICOM slices after `.nii.gz` is verified on disk (512GB SSD protection).
+    """
+    src_dir = Path(desensitized_dir)
     out_path = Path(output_nifti_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    nib.save(nib.Nifti1Image(vol_xyz, affine), str(out_path))
+
+    converted = _try_dcm2niix(src_dir, out_path)
+    if not converted:
+        dcm_files = sorted(src_dir.glob("*.dcm"))
+        if not dcm_files:
+            raise FileNotFoundError(f"No DICOM slices found in {desensitized_dir}")
+
+        datasets = [pydicom.dcmread(str(p)) for p in dcm_files]
+
+        def _sort_key(d: pydicom.Dataset) -> tuple[float, float]:
+            ipp = getattr(d, "ImagePositionPatient", None)
+            z_pos = float(ipp[2]) if (ipp is not None and len(ipp) >= 3) else 0.0
+            inst = float(getattr(d, "InstanceNumber", 0))
+            return (z_pos, inst)
+
+        datasets.sort(key=_sort_key)
+
+        slices = []
+        for ds in datasets:
+            arr = ds.pixel_array.astype(np.float32)
+            slope = float(getattr(ds, "RescaleSlope", 1.0))
+            intercept = float(getattr(ds, "RescaleIntercept", 0.0))
+            slices.append(arr * slope + intercept)
+
+        vol_zyx = np.stack(slices, axis=0)
+        vol_xyz = np.transpose(vol_zyx, (2, 1, 0))
+
+        ps = getattr(datasets[0], "PixelSpacing", [1.0, 1.0])
+        dx = float(ps[0]) if len(ps) >= 1 else 1.0
+        dy = float(ps[1]) if len(ps) >= 2 else 1.0
+        dz = float(getattr(datasets[0], "SliceThickness", 1.0) or 1.0)
+        affine = np.diag([dx, dy, dz, 1.0])
+        nib.save(nib.Nifti1Image(vol_xyz, affine), str(out_path))
+
+    if cleanup_intermediate_dicoms and out_path.exists() and out_path.stat().st_size > 0:
+        for dcm_file in src_dir.glob("*.dcm"):
+            try:
+                dcm_file.unlink()
+            except OSError:
+                pass
     return out_path
+
+
+def assess_image_quality(nifti_path: str | Path) -> dict[str, Any]:
+    """Deterministic image-level QC: slice count, intensity range, and inter-slice motion/artifact score."""
+    vol = np.asarray(nib.load(str(nifti_path)).get_fdata(), dtype=np.float32)
+    nz = int(vol.shape[2]) if vol.ndim == 3 else 1
+    if nz >= 2:
+        diffs = np.abs(np.diff(vol, axis=2))
+        inter_slice_mad = float(np.median(diffs))
+        global_std = float(np.std(vol)) + 1e-5
+        artifact_score = round(min(1.0, inter_slice_mad / global_std), 4)
+    else:
+        artifact_score = 0.0
+    bg_std = float(np.std(vol[vol < -500])) if np.any(vol < -500) else float(np.std(vol))
+    snr_est = round(float(abs(np.mean(vol)) / max(bg_std, 1.0)), 2)
+    return {
+        "slice_count": nz,
+        "volume_shape": list(vol.shape),
+        "snr_estimate": snr_est,
+        "artifact_score": artifact_score,
+        "artifact_risk": "HIGH" if artifact_score > 0.65 else "LOW",
+    }
+
+
+def get_nifti_slice_count(nifti_path: str | Path) -> int:
+    img = nib.load(str(nifti_path))
+    return int(img.shape[2]) if len(img.shape) >= 3 else 1
 
 
 def render_slice_preview_png(
@@ -66,11 +142,13 @@ def render_slice_preview_png(
     slice_z: int | None = None,
     window_width: float = 1500.0,
     window_level: float = -600.0,
+    show_mask: bool = True,
+    mask_alpha: float = 0.55,
 ) -> Path:
-    """Render an axial 2D CT slice with optional green ROI contour overlay."""
+    """Render an axial 2D CT slice with configurable window/level and optional green ROI overlay."""
     vol = np.asarray(nib.load(str(nifti_path)).get_fdata(), dtype=np.float32)
     mask: np.ndarray | None = None
-    if mask_path and Path(mask_path).exists():
+    if show_mask and mask_path and Path(mask_path).exists():
         mask = np.asarray(nib.load(str(mask_path)).get_fdata(), dtype=np.uint8) > 0
 
     nz = vol.shape[2]
@@ -92,10 +170,11 @@ def render_slice_preview_png(
     if mask is not None and mask.shape == vol.shape:
         m2d = mask[:, :, slice_z].T
         if np.any(m2d):
-            # Highlight ROI in semi-transparent bright green
-            rgb[m2d, 0] = (rgb[m2d, 0].astype(np.float32) * 0.4).astype(np.uint8)
-            rgb[m2d, 1] = np.clip(rgb[m2d, 1].astype(np.float32) * 0.4 + 155, 0, 255).astype(np.uint8)
-            rgb[m2d, 2] = (rgb[m2d, 2].astype(np.float32) * 0.4).astype(np.uint8)
+            alpha = max(0.0, min(1.0, float(mask_alpha)))
+            keep = 1.0 - alpha
+            rgb[m2d, 0] = (rgb[m2d, 0].astype(np.float32) * keep).astype(np.uint8)
+            rgb[m2d, 1] = np.clip(rgb[m2d, 1].astype(np.float32) * keep + 255.0 * alpha, 0, 255).astype(np.uint8)
+            rgb[m2d, 2] = (rgb[m2d, 2].astype(np.float32) * keep).astype(np.uint8)
 
     out_png = Path(output_png_path)
     out_png.parent.mkdir(parents=True, exist_ok=True)

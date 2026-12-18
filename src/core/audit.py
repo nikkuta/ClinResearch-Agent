@@ -220,12 +220,15 @@ def export_reproducible_bundle(
     if has_force_override and FORCED_OVERRIDE_TAG not in audit_tags:
         audit_tags.append(FORCED_OVERRIDE_TAG)
 
+    from src.core.security import get_privacy_mode
+
     manifest = {
-        "manifest_version": "1.0",
+        "manifest_version": "1.1",
         "cohort_id": cohort_id,
         "cohort_name": cohort["name"],
         "exported_at": datetime.now(timezone.utc).isoformat(),
         "exported_by_role": UserRole.PI.value,
+        "privacy_mode": get_privacy_mode().value,
         "non_diagnostic_disclaimer": NON_DIAGNOSTIC_DISCLAIMER,
         "llm_model_name": resolved_llm,
         "prompt_version": prompt_version,
@@ -238,6 +241,8 @@ def export_reproducible_bundle(
         },
         "stats_summary": {
             "stats_run_id": latest_stats["run_id"],
+            "analysis_mode": stats_res.get("analysis_mode", "group_compare"),
+            "target_nodule_policy": stats_res.get("target_nodule_policy", "user_selected"),
             "fdr_method": stats_res.get("fdr_method"),
             "cv_strategy": stats_res.get("cv_strategy"),
             "patient_cv_auc": stats_res.get("patient_cv_auc"),

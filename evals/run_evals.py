@@ -85,8 +85,11 @@ def _eval_dim2_dirty_qc(cases: list[dict[str, Any]], client: LLMClient) -> tuple
 
 
 def run_eval_suite(*, profile_name: str = "deepseek_api", offline_mode: bool = True) -> dict[str, Any]:
+    from src.core.security import PrivacyMode
+
     ds = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
-    client = LLMClient(profile_name=profile_name, offline_mode=offline_mode)
+    pmode = PrivacyMode.LOCAL_ONLY if offline_mode else PrivacyMode.HYBRID_DEV
+    client = LLMClient(profile_name=profile_name, offline_mode=offline_mode, privacy_mode=pmode)
     latencies_ms: list[int] = []
 
     # Dim 1: Intent & Plan

@@ -104,6 +104,7 @@ class CacheStore:
                     mean_hu REAL NOT NULL,
                     lobe_label TEXT NOT NULL,
                     lobe_override INTEGER DEFAULT 0,
+                    is_target_nodule INTEGER DEFAULT 0,
                     qa_flags_json TEXT DEFAULT '[]',
                     preview_png TEXT,
                     reviewed_by_role TEXT,
@@ -441,19 +442,25 @@ class CacheStore:
         mean_hu: float,
         lobe_label: str,
         lobe_override: bool = False,
+        is_target_nodule: bool = False,
         qa_flags: list[str] | None = None,
         preview_png: str | None = None,
         reviewed_by_role: str | None = None,
     ) -> dict[str, Any]:
         now = _utc_now()
         with self._connect() as conn:
+            if is_target_nodule:
+                conn.execute(
+                    "UPDATE rois SET is_target_nodule = 0 WHERE cohort_id = ? AND pseudo_id = ?",
+                    (cohort_id, pseudo_id),
+                )
             conn.execute(
                 """
                 INSERT INTO rois (
                     roi_id, cohort_id, batch_id, pseudo_id, status, source, mask_path, roi_mask_hash,
                     bbox_json, volume_mm3, max_diameter_mm, mean_hu, lobe_label, lobe_override,
-                    qa_flags_json, preview_png, reviewed_by_role, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    is_target_nodule, qa_flags_json, preview_png, reviewed_by_role, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(roi_id) DO UPDATE SET
                     status=excluded.status,
                     source=excluded.source,
@@ -465,6 +472,7 @@ class CacheStore:
                     mean_hu=excluded.mean_hu,
                     lobe_label=excluded.lobe_label,
                     lobe_override=excluded.lobe_override,
+                    is_target_nodule=excluded.is_target_nodule,
                     qa_flags_json=excluded.qa_flags_json,
                     preview_png=COALESCE(excluded.preview_png, rois.preview_png),
                     reviewed_by_role=COALESCE(excluded.reviewed_by_role, rois.reviewed_by_role),
@@ -485,6 +493,7 @@ class CacheStore:
                     mean_hu,
                     lobe_label,
                     int(lobe_override),
+                    int(is_target_nodule),
                     json.dumps(qa_flags or []),
                     preview_png,
                     reviewed_by_role,
@@ -492,6 +501,18 @@ class CacheStore:
                 ),
             )
         return self.get_roi(roi_id)  # type: ignore[return-value]
+
+    def set_cohort_clinical_csv(
+        self, cohort_id: str, *, csv_path: str, patient_id_col: str = "PatientID", group_col: str | None = None
+    ) -> dict[str, Any]:
+        return self.update_cohort(
+            cohort_id,
+            metadata_patch={
+                "cohort_csv_path": csv_path,
+                "cohort_patient_id_col": patient_id_col,
+                "cohort_group_col": group_col,
+            },
+        )
 
     def get_roi(self, roi_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -527,6 +548,7 @@ class CacheStore:
     def _parse_roi_row(row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
         d["lobe_override"] = bool(d["lobe_override"])
+        d["is_target_nodule"] = bool(d.get("is_target_nodule", 0))
         d["bbox"] = json.loads(d.pop("bbox_json") or "[]")
         d["qa_flags"] = json.loads(d.pop("qa_flags_json") or "[]")
         return d

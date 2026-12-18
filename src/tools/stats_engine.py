@@ -69,18 +69,41 @@ def _apply_filters(df: pd.DataFrame, filters: dict[str, Any] | None) -> pd.DataF
     return out
 
 
+def _aggregate_target_nodule(df: pd.DataFrame, policy: str = "user_selected") -> pd.DataFrame:
+    """Enforce strict 1-Patient-1-Row aggregation when a patient has multiple approved nodules."""
+    if "patient_hash" not in df.columns:
+        df = df.copy()
+        df["patient_hash"] = df["pseudo_id"]
+    if df["patient_hash"].nunique() == len(df):
+        return df
+
+    work = df.copy()
+    if "is_target_nodule" not in work.columns:
+        work["is_target_nodule"] = False
+    vol_col = "feat_volume_mm3" if "feat_volume_mm3" in work.columns else None
+
+    if policy == "user_selected":
+        sort_cols = ["is_target_nodule"] + ([vol_col] if vol_col else [])
+        work = work.sort_values(by=sort_cols, ascending=[False] * len(sort_cols))
+    elif vol_col:
+        work = work.sort_values(by=[vol_col], ascending=[False])
+    return work.drop_duplicates(subset=["patient_hash"], keep="first").reset_index(drop=True)
+
+
 def run_stats_and_plots(
     *,
     feature_parquet_path: str | Path,
     output_dir: str | Path,
-    group_col: str = "clinical_group",
+    group_col: str | None = "clinical_group",
+    analysis_mode: str = "group_compare",  # "descriptive" | "group_compare"
+    target_nodule_policy: str = "user_selected",  # "user_selected" | "largest_volume"
     filters: dict[str, Any] | None = None,
     force_override: ForceOverrideRequest | None = None,
     operator_role: UserRole | str = UserRole.PI,
     min_group_size: int = 5,
     dpi: int = 300,
 ) -> ToolResult:
-    """Execute deterministic group comparisons, BH-FDR correction, patient-level GroupKFold CV, Table 1, and plots."""
+    """Execute deterministic descriptive or group-comparison stats, BH-FDR, GroupKFold, Table 1, and plots."""
     pq_path = Path(feature_parquet_path)
     if not pq_path.exists():
         return ToolResult(
@@ -101,11 +124,97 @@ def run_stats_and_plots(
             message="筛选后无有效病例可供统计分析。",
         )
 
+    if "patient_hash" not in df.columns:
+        df["patient_hash"] = df["pseudo_id"]
+
+    # Multi-nodule patient-level aggregation (1-Patient-1-Row)
+    df = _aggregate_target_nodule(df, policy=target_nodule_policy)
+    feature_cols = [c for c in df.columns if c.startswith("feat_") and pd.api.types.is_numeric_dtype(df[c])]
+    if not feature_cols:
+        return ToolResult(
+            ok=False,
+            error_code=ErrorCode.ERR_RADIOMICS_FAILED,
+            message="未发现可用的数值型组学特征列。",
+        )
+
+    safe_dpi = 600 if int(dpi) >= 600 else 300
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fig_dir = out_dir / "figures"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+
+    # Mode 1: Descriptive baseline analysis (works even without clinical group_col!)
+    if analysis_mode == "descriptive" or not group_col:
+        desc_rows: list[dict[str, Any]] = []
+        for feat in feature_cols:
+            arr = df[feat].dropna().to_numpy(dtype=np.float64)
+            if len(arr) == 0:
+                continue
+            q25, q50, q75 = np.percentile(arr, [25, 50, 75])
+            desc_rows.append(
+                {
+                    "feature": feat,
+                    "n": int(len(arr)),
+                    "mean": round(float(np.mean(arr)), 4),
+                    "sd": round(float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0, 4),
+                    "median": round(float(q50), 4),
+                    "iqr_q25": round(float(q25), 4),
+                    "iqr_q75": round(float(q75), 4),
+                    "min": round(float(np.min(arr)), 4),
+                    "max": round(float(np.max(arr)), 4),
+                }
+            )
+        table1_path = out_dir / "table1_baseline.csv"
+        pd.DataFrame(desc_rows).to_csv(table1_path, index=False, encoding="utf-8-sig")
+
+        top_feat = feature_cols[0]
+        fig, ax = plt.subplots(figsize=(5.5, 4.5))
+        ax.hist(df[top_feat].dropna().to_numpy(), bins=min(15, max(5, len(df) // 2)), color="#0f766e", alpha=0.8)
+        ax.set_xlabel(top_feat)
+        ax.set_ylabel("Patient Count")
+        ax.set_title(f"Descriptive Distribution: {top_feat} (N={len(df)})", fontsize=10)
+        ax.grid(alpha=0.25)
+        fig.tight_layout()
+        dist_path = fig_dir / f"descriptive_dist_{safe_dpi}dpi.png"
+        fig.savefig(dist_path, dpi=safe_dpi)
+        plt.close(fig)
+
+        payload = {
+            "analysis_mode": "descriptive",
+            "target_nodule_policy": target_nodule_policy,
+            "n_cases": int(len(df)),
+            "n_patients": int(df["patient_hash"].nunique()),
+            "group_patient_counts": {"ALL": int(df["patient_hash"].nunique())},
+            "filters": filters or {},
+            "fdr_method": "N/A (descriptive)",
+            "cv_strategy": "N/A (descriptive)",
+            "patient_cv_auc": None,
+            "n_features_tested": len(desc_rows),
+            "n_fdr_significant": 0,
+            "descriptive_summary": desc_rows,
+            "normality_tests": {},
+            "group_tests": [],
+            "table1_path": str(table1_path),
+            "figure_paths": [str(dist_path)],
+            "dpi": safe_dpi,
+            "force_override": ForceOverrideRequest().model_dump(),
+            "audit_tags": [],
+            "non_diagnostic_disclaimer": NON_DIAGNOSTIC_DISCLAIMER,
+        }
+        stats_json_path = out_dir / "stats_results.json"
+        stats_json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        payload["stats_json_path"] = str(stats_json_path)
+        return ToolResult(
+            ok=True,
+            message=f"探索性基线定量统计完成：共纳入 {payload['n_patients']} 例患者（策略: {target_nodule_policy}），输出 {len(desc_rows)} 项特征分布。",
+            data=payload,
+        )
+
     if group_col not in df.columns or df[group_col].isna().all():
         return ToolResult(
             ok=False,
             error_code=ErrorCode.ERR_MISSING_GROUP_LABEL,
-            message=f"特征表缺少有效分组列 `{group_col}`。",
+            message=f"特征表缺少有效分组列 `{group_col}`（若无临床分组表，可切换为 descriptive 探索模式）。",
         )
 
     df = df.dropna(subset=[group_col]).copy()
@@ -128,10 +237,6 @@ def run_stats_and_plots(
                 message="强制覆盖统计学方法必须由 PI 勾选风险确认并填写方法学理由。",
             )
         audit_tags.append(FORCED_OVERRIDE_TAG)
-
-    # Check group counts at patient level
-    if "patient_hash" not in df.columns:
-        df["patient_hash"] = df["pseudo_id"]
 
     # Ensure each patient belongs to a single group
     patient_groups = df.groupby("patient_hash")[group_col].nunique()
@@ -160,14 +265,6 @@ def run_stats_and_plots(
             error_code=ErrorCode.ERR_SAMPLE_SIZE_TOO_SMALL,
             message=f"分组样本量不足（最低要求每组 ≥ {min_group_size} 例患者）：{group_patient_counts}。",
             data={"group_patient_counts": group_patient_counts},
-        )
-
-    feature_cols = [c for c in df.columns if c.startswith("feat_") and pd.api.types.is_numeric_dtype(df[c])]
-    if not feature_cols:
-        return ToolResult(
-            ok=False,
-            error_code=ErrorCode.ERR_RADIOMICS_FAILED,
-            message="未发现可用的数值型组学特征列。",
         )
 
     normality_tests: dict[str, dict[str, Any]] = {}
@@ -350,6 +447,8 @@ def run_stats_and_plots(
 
     n_sig = sum(1 for t in group_tests if t["significant_fdr"])
     result_payload = {
+        "analysis_mode": "group_compare",
+        "target_nodule_policy": target_nodule_policy,
         "n_cases": int(len(df)),
         "n_patients": int(df["patient_hash"].nunique()),
         "group_patient_counts": group_patient_counts,
