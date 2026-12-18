@@ -116,6 +116,8 @@ def _extract_single_roi_features(item: dict[str, Any]) -> tuple[dict[str, Any] |
         "cache_key": item["cache_key"],
         "cohort_id": item["cohort_id"],
         "batch_id": item["batch_id"],
+        "batch_role": item.get("batch_role", "INTERNAL_TRAIN"),
+        "observer_id": item.get("observer_id", "primary"),
         "pseudo_id": pseudo_id,
         "patient_hash": item["patient_hash"],
         "roi_id": roi_id,

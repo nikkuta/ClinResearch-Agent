@@ -47,6 +47,11 @@ class BatchStatus(StrEnum):
     CACHED = "CACHED"
 
 
+class BatchRole(StrEnum):
+    INTERNAL_TRAIN = "INTERNAL_TRAIN"
+    EXTERNAL_TEST = "EXTERNAL_TEST"
+
+
 class CaseImagingStatus(StrEnum):
     PENDING = "PENDING"
     IMAGING_RUNNING = "IMAGING_RUNNING"
@@ -103,6 +108,13 @@ class ErrorCode(StrEnum):
     ERR_SAMPLE_SIZE_TOO_SMALL = "ERR_SAMPLE_SIZE_TOO_SMALL"
     ERR_PATIENT_LEAKAGE_DETECTED = "ERR_PATIENT_LEAKAGE_DETECTED"
     ERR_STAT_ASSUMPTION_VIOLATED = "ERR_STAT_ASSUMPTION_VIOLATED"
+
+    # v1.2 Reviewer-Defense & Research Modeling
+    ERR_ICC_SAMPLE_TOO_SMALL = "ERR_ICC_SAMPLE_TOO_SMALL"
+    ERR_NO_STABLE_FEATURES = "ERR_NO_STABLE_FEATURES"
+    ERR_LASSO_ZERO_FEATURES = "ERR_LASSO_ZERO_FEATURES"
+    ERR_SURVIVAL_EVENTS_TOO_FEW = "ERR_SURVIVAL_EVENTS_TOO_FEW"
+    ERR_INVALID_SURVIVAL_COLUMNS = "ERR_INVALID_SURVIVAL_COLUMNS"
 
 
 class ToolResult(BaseModel):
@@ -178,6 +190,7 @@ class ROICandidate(BaseModel):
     lobe_label: str = "UNKNOWN"
     lobe_override: bool = False
     is_target_nodule: bool = False
+    observer_id: str = "primary"
     qa_flags: list[str] = Field(default_factory=list)
     preview_png: str | None = None
 

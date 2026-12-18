@@ -57,6 +57,8 @@ class CacheStore:
                     batch_dir TEXT NOT NULL,
                     csv_path TEXT,
                     group_col TEXT,
+                    batch_role TEXT NOT NULL DEFAULT 'INTERNAL_TRAIN',
+                    center_code TEXT DEFAULT '',
                     status TEXT NOT NULL,
                     qc_result_json TEXT DEFAULT '{}',
                     resumed_from_checkpoint INTEGER DEFAULT 0,
@@ -105,6 +107,7 @@ class CacheStore:
                     lobe_label TEXT NOT NULL,
                     lobe_override INTEGER DEFAULT 0,
                     is_target_nodule INTEGER DEFAULT 0,
+                    observer_id TEXT NOT NULL DEFAULT 'primary',
                     qa_flags_json TEXT DEFAULT '[]',
                     preview_png TEXT,
                     reviewed_by_role TEXT,
@@ -126,6 +129,29 @@ class CacheStore:
                     FOREIGN KEY (cohort_id) REFERENCES cohorts(cohort_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS icc_runs (
+                    run_id TEXT PRIMARY KEY,
+                    cohort_id TEXT NOT NULL,
+                    observer_a TEXT NOT NULL,
+                    observer_b TEXT NOT NULL,
+                    icc_threshold REAL NOT NULL,
+                    result_json TEXT NOT NULL,
+                    created_by_role TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (cohort_id) REFERENCES cohorts(cohort_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS modeling_runs (
+                    run_id TEXT PRIMARY KEY,
+                    cohort_id TEXT NOT NULL,
+                    config_json TEXT DEFAULT '{}',
+                    result_json TEXT NOT NULL,
+                    stale INTEGER DEFAULT 0,
+                    created_by_role TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (cohort_id) REFERENCES cohorts(cohort_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS telemetry_events (
                     event_id TEXT PRIMARY KEY,
                     event_name TEXT NOT NULL,
@@ -137,6 +163,15 @@ class CacheStore:
                 );
                 """
             )
+            # Safe additive migrations for pre-v1.2 SQLite databases
+            batch_cols = {r["name"] for r in conn.execute("PRAGMA table_info(batches)").fetchall()}
+            if "batch_role" not in batch_cols:
+                conn.execute("ALTER TABLE batches ADD COLUMN batch_role TEXT NOT NULL DEFAULT 'INTERNAL_TRAIN'")
+            if "center_code" not in batch_cols:
+                conn.execute("ALTER TABLE batches ADD COLUMN center_code TEXT DEFAULT ''")
+            roi_cols = {r["name"] for r in conn.execute("PRAGMA table_info(rois)").fetchall()}
+            if "observer_id" not in roi_cols:
+                conn.execute("ALTER TABLE rois ADD COLUMN observer_id TEXT NOT NULL DEFAULT 'primary'")
 
     # --- Cohorts ---
     def create_cohort(
@@ -223,6 +258,8 @@ class CacheStore:
         group_col: str | None,
         status: str,
         created_by_role: str,
+        batch_role: str = "INTERNAL_TRAIN",
+        center_code: str = "",
         batch_id: str | None = None,
     ) -> dict[str, Any]:
         bid = batch_id or f"BAT_{uuid.uuid4().hex[:8].upper()}"
@@ -231,12 +268,29 @@ class CacheStore:
             conn.execute(
                 """
                 INSERT INTO batches (
-                    batch_id, cohort_id, batch_dir, csv_path, group_col, status, created_by_role, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    batch_id, cohort_id, batch_dir, csv_path, group_col, batch_role, center_code,
+                    status, created_by_role, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (bid, cohort_id, batch_dir, csv_path, group_col, status, created_by_role, now, now),
+                (bid, cohort_id, batch_dir, csv_path, group_col, batch_role, center_code, status, created_by_role, now, now),
             )
         return self.get_batch(bid)  # type: ignore[return-value]
+
+    def get_batch_role_map(self, cohort_id: str) -> dict[str, str]:
+        return {b["batch_id"]: str(b.get("batch_role") or "INTERNAL_TRAIN") for b in self.list_batches(cohort_id)}
+
+    def check_cross_role_patient_leakage(self, cohort_id: str) -> list[str]:
+        """Return sorted list of patient_hash values appearing in BOTH INTERNAL_TRAIN and EXTERNAL_TEST batches."""
+        role_map = self.get_batch_role_map(cohort_id)
+        train_hashes: set[str] = set()
+        ext_hashes: set[str] = set()
+        for c in self.list_cases(cohort_id, active_only=True):
+            r = role_map.get(c["batch_id"], "INTERNAL_TRAIN")
+            if r == "EXTERNAL_TEST":
+                ext_hashes.add(str(c["patient_hash"]))
+            else:
+                train_hashes.add(str(c["patient_hash"]))
+        return sorted(train_hashes & ext_hashes)
 
     def get_batch(self, batch_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -443,6 +497,7 @@ class CacheStore:
         lobe_label: str,
         lobe_override: bool = False,
         is_target_nodule: bool = False,
+        observer_id: str = "primary",
         qa_flags: list[str] | None = None,
         preview_png: str | None = None,
         reviewed_by_role: str | None = None,
@@ -451,16 +506,16 @@ class CacheStore:
         with self._connect() as conn:
             if is_target_nodule:
                 conn.execute(
-                    "UPDATE rois SET is_target_nodule = 0 WHERE cohort_id = ? AND pseudo_id = ?",
-                    (cohort_id, pseudo_id),
+                    "UPDATE rois SET is_target_nodule = 0 WHERE cohort_id = ? AND pseudo_id = ? AND observer_id = ?",
+                    (cohort_id, pseudo_id, observer_id),
                 )
             conn.execute(
                 """
                 INSERT INTO rois (
                     roi_id, cohort_id, batch_id, pseudo_id, status, source, mask_path, roi_mask_hash,
                     bbox_json, volume_mm3, max_diameter_mm, mean_hu, lobe_label, lobe_override,
-                    is_target_nodule, qa_flags_json, preview_png, reviewed_by_role, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    is_target_nodule, observer_id, qa_flags_json, preview_png, reviewed_by_role, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(roi_id) DO UPDATE SET
                     status=excluded.status,
                     source=excluded.source,
@@ -473,6 +528,7 @@ class CacheStore:
                     lobe_label=excluded.lobe_label,
                     lobe_override=excluded.lobe_override,
                     is_target_nodule=excluded.is_target_nodule,
+                    observer_id=excluded.observer_id,
                     qa_flags_json=excluded.qa_flags_json,
                     preview_png=COALESCE(excluded.preview_png, rois.preview_png),
                     reviewed_by_role=COALESCE(excluded.reviewed_by_role, rois.reviewed_by_role),
@@ -494,6 +550,7 @@ class CacheStore:
                     lobe_label,
                     int(lobe_override),
                     int(is_target_nodule),
+                    observer_id,
                     json.dumps(qa_flags or []),
                     preview_png,
                     reviewed_by_role,
@@ -528,6 +585,7 @@ class CacheStore:
         batch_id: str | None = None,
         pseudo_id: str | None = None,
         status: str | None = None,
+        observer_id: str | None = None,
     ) -> list[dict[str, Any]]:
         query = "SELECT * FROM rois WHERE cohort_id = ?"
         params: list[Any] = [cohort_id]
@@ -540,6 +598,9 @@ class CacheStore:
         if status is not None:
             query += " AND status = ?"
             params.append(status)
+        if observer_id is not None:
+            query += " AND observer_id = ?"
+            params.append(observer_id)
         query += " ORDER BY pseudo_id ASC, roi_id ASC"
         with self._connect() as conn:
             return [self._parse_roi_row(r) for r in conn.execute(query, params).fetchall()]
@@ -549,6 +610,7 @@ class CacheStore:
         d = dict(row)
         d["lobe_override"] = bool(d["lobe_override"])
         d["is_target_nodule"] = bool(d.get("is_target_nodule", 0))
+        d["observer_id"] = str(d.get("observer_id") or "primary")
         d["bbox"] = json.loads(d.pop("bbox_json") or "[]")
         d["qa_flags"] = json.loads(d.pop("qa_flags_json") or "[]")
         return d
@@ -602,6 +664,94 @@ class CacheStore:
             d["result"] = json.loads(d.pop("result_json") or "{}")
             d["force_override"] = json.loads(d.pop("force_override_json") or "{}")
             d["audit_tags"] = json.loads(d.pop("audit_tags_json") or "[]")
+            return d
+
+    # --- ICC Runs (v1.2) ---
+    def save_icc_run(
+        self,
+        *,
+        cohort_id: str,
+        observer_a: str,
+        observer_b: str,
+        icc_threshold: float,
+        result: dict[str, Any],
+        created_by_role: str,
+    ) -> dict[str, Any]:
+        run_id = f"ICC_{uuid.uuid4().hex[:8].upper()}"
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO icc_runs (
+                    run_id, cohort_id, observer_a, observer_b, icc_threshold, result_json, created_by_role, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    cohort_id,
+                    observer_a,
+                    observer_b,
+                    float(icc_threshold),
+                    json.dumps(result, ensure_ascii=False),
+                    created_by_role,
+                    now,
+                ),
+            )
+        return self.get_latest_icc_run(cohort_id)  # type: ignore[return-value]
+
+    def get_latest_icc_run(self, cohort_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM icc_runs WHERE cohort_id = ? ORDER BY created_at DESC LIMIT 1",
+                (cohort_id,),
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["result"] = json.loads(d.pop("result_json") or "{}")
+            return d
+
+    # --- Modeling Runs (v1.2) ---
+    def save_modeling_run(
+        self,
+        *,
+        cohort_id: str,
+        config: dict[str, Any],
+        result: dict[str, Any],
+        created_by_role: str,
+    ) -> dict[str, Any]:
+        run_id = f"MOD_{uuid.uuid4().hex[:8].upper()}"
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO modeling_runs (
+                    run_id, cohort_id, config_json, result_json, stale, created_by_role, created_at
+                ) VALUES (?, ?, ?, ?, 0, ?, ?)
+                """,
+                (
+                    run_id,
+                    cohort_id,
+                    json.dumps(config, ensure_ascii=False),
+                    json.dumps(result, ensure_ascii=False),
+                    created_by_role,
+                    now,
+                ),
+            )
+        return self.get_latest_modeling_run(cohort_id)  # type: ignore[return-value]
+
+    def get_latest_modeling_run(self, cohort_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM modeling_runs WHERE cohort_id = ? ORDER BY created_at DESC LIMIT 1",
+                (cohort_id,),
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["stale"] = bool(d["stale"])
+            d["config"] = json.loads(d.pop("config_json") or "{}")
+            d["result"] = json.loads(d.pop("result_json") or "{}")
             return d
 
     # --- Telemetry Events (Zero PII) ---

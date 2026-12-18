@@ -9,6 +9,7 @@ from typing import Any
 from src.core.cache_store import CacheStore
 from src.core.contracts import (
     BatchEffectReport,
+    BatchRole,
     BatchStatus,
     CaseImagingStatus,
     CohortStatus,
@@ -84,6 +85,8 @@ class CohortStateMachine:
         group_col: str | None = None,
         qc_rules: QCRules | None = None,
         role: UserRole | str = UserRole.ASSISTANT,
+        batch_role: BatchRole | str = BatchRole.INTERNAL_TRAIN,
+        center_code: str = "",
     ) -> ToolResult:
         cohort = self.store.get_cohort(cohort_id)
         if not cohort:
@@ -96,6 +99,7 @@ class CohortStateMachine:
         eff_csv = csv_path or meta.get("cohort_csv_path")
         eff_pid_col = patient_id_col or meta.get("cohort_patient_id_col") or "PatientID"
         eff_group_col = group_col if group_col is not None else meta.get("cohort_group_col")
+        b_role = BatchRole(batch_role)
 
         role_val = UserRole(role)
         batch = self.store.create_batch(
@@ -105,6 +109,8 @@ class CohortStateMachine:
             group_col=eff_group_col,
             status=BatchStatus.QC_RUNNING.value,
             created_by_role=role_val.value,
+            batch_role=b_role.value,
+            center_code=center_code.strip(),
         )
         batch_id = batch["batch_id"]
         self.store.update_cohort(cohort_id, status=CohortStatus.QC_AND_ALIGN.value)
@@ -113,10 +119,22 @@ class CohortStateMachine:
             operator_role=role_val.value,
             cohort_id=cohort_id,
             batch_id=batch_id,
-            payload={"csv_provided": eff_csv is not None},
+            payload={"csv_provided": eff_csv is not None, "batch_role": b_role.value, "center_code": center_code.strip()},
         )
 
-        existing_hashes = self.store.get_existing_patient_hashes(cohort_id, exclude_batch_id=batch_id)
+        # Separate same-role duplicate check vs strict cross-role leakage check
+        role_map = self.store.get_batch_role_map(cohort_id)
+        opposite_role_hashes: set[str] = set()
+        same_role_hashes: set[str] = set()
+        for c in self.store.list_cases(cohort_id, active_only=True):
+            if c["batch_id"] == batch_id:
+                continue
+            r = role_map.get(c["batch_id"], BatchRole.INTERNAL_TRAIN.value)
+            if r != b_role.value:
+                opposite_role_hashes.add(str(c["patient_hash"]))
+            else:
+                same_role_hashes.add(str(c["patient_hash"]))
+
         out_dir = Path(output_base_dir) / cohort_id / batch_id / "desensitized"
 
         qc_res = run_dicom_qc(
@@ -125,9 +143,35 @@ class CohortStateMachine:
             csv_path=eff_csv,
             patient_id_col=eff_pid_col,
             group_col=eff_group_col,
-            existing_patient_hashes=existing_hashes,
+            existing_patient_hashes=same_role_hashes,
             qc_rules=qc_rules,
         )
+
+        # Strict v1.2 anti-leakage check: reject if ANY case overlaps between INTERNAL_TRAIN and EXTERNAL_TEST
+        leaked_cases = [
+            c for c in qc_res.data.get("clean_cases", []) if str(c["patient_hash"]) in opposite_role_hashes
+        ]
+        if leaked_cases:
+            leaked_ids = [c["pseudo_id"] for c in leaked_cases]
+            self.store.update_batch(
+                batch_id,
+                status=BatchStatus.QC_BLOCKED.value,
+                qc_result={
+                    "ok": False,
+                    "error_code": ErrorCode.ERR_PATIENT_LEAKAGE_DETECTED.value,
+                    "leaked_pseudo_ids": leaked_ids,
+                },
+            )
+            self.store.update_cohort(cohort_id, status=CohortStatus.QC_RECOVERY.value)
+            return ToolResult(
+                ok=False,
+                error_code=ErrorCode.ERR_PATIENT_LEAKAGE_DETECTED,
+                message=(
+                    f"检测到 {len(leaked_ids)} 例患者同时存在于 INTERNAL_TRAIN 与 EXTERNAL_TEST 批次（{leaked_ids[:5]}），"
+                    "为防止外部验证集数据泄露已强制阻断导入。"
+                ),
+                data={"batch_id": batch_id, "batch_role": b_role.value, "leaked_pseudo_ids": leaked_ids},
+            )
 
         # Persist clean cases discovered in this batch
         csv_align = qc_res.data.get("csv_alignment", {})
@@ -162,6 +206,7 @@ class CohortStateMachine:
             batch_id=batch_id,
             payload={
                 "ok": qc_res.ok,
+                "batch_role": b_role.value,
                 "error_code": qc_res.error_code.value if qc_res.error_code else None,
                 "clean_count": len(qc_res.data.get("clean_cases", [])),
                 "excluded_count": len(qc_res.data.get("excluded_cases", [])),
@@ -172,7 +217,7 @@ class CohortStateMachine:
             ok=qc_res.ok,
             error_code=qc_res.error_code,
             message=qc_res.message,
-            data={"batch_id": batch_id, **qc_res.data},
+            data={"batch_id": batch_id, "batch_role": b_role.value, **qc_res.data},
             warnings=qc_res.warnings,
         )
 
