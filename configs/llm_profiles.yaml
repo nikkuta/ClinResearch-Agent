@@ -19,6 +19,15 @@ profiles:
     est_vram_gb: 0.0
     timeout_seconds: 60
 
+  qwen3_14b_api:
+    provider: "openai_compatible"
+    model_name: "Qwen/Qwen3-14B"
+    base_url: "https://api.siliconflow.cn/v1"
+    api_key_env: "SILICONFLOW_API_KEY"
+    uses_local_gpu: false
+    est_vram_gb: 0.0
+    timeout_seconds: 90
+
   qwen25_14b_local:
     provider: "ollama"
     model_name: "qwen2.5:14b-instruct-q4_K_M"
