@@ -298,6 +298,7 @@ def run_dicom_qc(
                 csv_only_count = len(csv_pids - set(raw_pid_to_pseudo.keys()))
 
                 group_counts: dict[str, int] = {}
+                pseudo_to_group: dict[str, str] = {}
                 if group_col is not None and matched_raw:
                     matched_df = df[df[patient_id_col].isin(matched_raw)]
                     if matched_df[group_col].isna().any():
@@ -305,6 +306,10 @@ def run_dicom_qc(
                         csv_error_msg = f"匹配病例中存在 `{group_col}` 分组标签缺失值。"
                     else:
                         group_counts = {str(k): int(v) for k, v in matched_df[group_col].value_counts().to_dict().items()}
+                        for _, row in matched_df.iterrows():
+                            raw_id = str(row[patient_id_col]).strip()
+                            if raw_id in raw_pid_to_pseudo:
+                                pseudo_to_group[raw_pid_to_pseudo[raw_id]] = str(row[group_col]).strip()
 
                 csv_report = CSVAlignmentReport(
                     csv_provided=True,
@@ -314,6 +319,7 @@ def run_dicom_qc(
                     imaging_only_pseudo_ids=imaging_only,
                     csv_only_count=csv_only_count,
                     group_counts=group_counts,
+                    pseudo_to_group=pseudo_to_group,
                 )
 
                 if not matched_pseudos and csv_error_code is None:
