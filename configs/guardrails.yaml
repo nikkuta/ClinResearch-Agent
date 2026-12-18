@@ -1,9 +1,18 @@
+deployment:
+  # LOCAL_ONLY blocks all outbound HTTP LLM API calls (default for hospital deployments).
+  # Set to HYBRID_DEV only during local development or offline eval benchmarking.
+  privacy_mode: "LOCAL_ONLY"
+
 qc:
   require_modality: "CT"
   max_slice_thickness_mm: 3.0
   min_slices_per_series: 10
   batch_effect_thickness_spread_mm: 1.5
-  desensitize_salt: "clinresearch-local-salt-v1"
+  # Never hardcode production desensitization salt in Git.
+  # Runtime loads from env var CLINRESEARCH_SALT or generates a random local secret file.
+  desensitize_salt_env: "CLINRESEARCH_SALT"
+  desensitize_salt_file: ".local_secret"
+  cleanup_intermediate_dicom_after_nifti: true
 
 non_diagnostic_guardrails:
   forbidden_terms:

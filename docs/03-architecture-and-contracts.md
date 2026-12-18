@@ -73,9 +73,11 @@ ClinResearch-Agent/
 
 ## 3. 关键数据对象与缓存 Key 规范
 
-1. **层级关系**：`Cohort (研究队列) 1 : N Batch (导入批次) 1 : M Case (脱敏病例 pseudo_id)`。
-2. **不可逆/受控脱敏映射**：
-   - 本地独立加密/受控表保存 `PatientID <-> pseudo_id`（仅在本地工作站可见）；送入 LLM 的所有上下文**严禁出现原始姓名、住院号、检查日期等 PII**。
+1. **层级关系**：`Cohort (研究队列，挂载总临床CSV与模型版本锁) 1 : N Batch (导入批次) 1 : M Case (脱敏病例 pseudo_id)`。
+2. **脱敏安全与存储生命周期**：
+   - **动态随机盐值**：脱敏盐值在本地首次安装或新建 Cohort 时通过 `secrets.token_hex(32)` 自动生成并存放在本地忽略文件（如 `.local_secret` / 环境变量 `CLINRESEARCH_SALT`），**严禁硬编码写入 Git 仓库**，防止医院连续住院号被彩虹表反推。
+   - **PII 隔离**：本地受控表保存 `PatientID <-> pseudo_id`；送入 LLM 的所有上下文**严禁出现原始姓名、住院号、检查日期等 PII**。
+   - **512GB 硬盘空间保护**：原始 DICOM 只读不改；脱敏 DICOM 经 `dcm2niix` 转为标准 `.nii.gz` 后，默认自动清理中间脱敏 DICOM 切片（仅保留 `.nii.gz` 与脱敏元数据 JSON）。
 3. **特征缓存 Key（实现大队列分批累加 & 追问秒级增量重算）**：
    ```text
    cache_key = sha256(
@@ -86,7 +88,7 @@ ClinResearch-Agent/
        radiomics_params_hash
    )
    ```
-   - 追问筛选条件（如“剔除 `SliceThickness > 3mm`”）或统计方法调整：**100% 命中 `cache_key`**，跳过 `IMAGING_EXEC`，直接重跑 `stats_engine.py`。
+   - 追问筛选条件（如“剔除 `SliceThickness > 3mm`”）或统计方法调整：**100% 命中 `cache_key`**，跳过 `IMAGING_SEG` 与 `FEATURE_EXTRACT`，直接重跑 `stats_engine.py`。
    - 站内修改某个病例的结节 ROI：只更新该病例的 `roi_mask_hash`，**仅重算这 1 例的 `PyRadiomics` 特征**。
 
 ---
@@ -108,11 +110,11 @@ ClinResearch-Agent/
 
 | 工具模块 | 核心输入 | 核心输出 (`data`) | 结构化错误码 (`error_code`) |
 | :--- | :--- | :--- | :--- |
-| **`dicom_qc`** | `batch_dir`, `csv_path?`, `qc_rules` | `clean_cases[]`, `excluded_cases[]`, `batch_effect_report` (`Manufacturer`, `SliceThickness`, `ConvolutionKernel` 分布), `csv_alignment` | `ERR_EMPTY_INPUT`, `ERR_NO_VALID_CT`, `ERR_SECONDARY_SCREENSHOT_ONLY`, `ERR_BATCH_EFFECT_HIGH`, `ERR_CSV_ID_MISMATCH`, `ERR_DUPLICATE_PATIENT_ACROSS_BATCH` |
+| **`dicom_qc`** | `batch_dir`, `cohort_csv_path?`, `qc_rules` | `clean_cases[]`, `excluded_cases[]`, `batch_effect_report` (`Manufacturer`, `SliceThickness`, `ConvolutionKernel` 分布), `csv_alignment` | `ERR_EMPTY_INPUT`, `ERR_NO_VALID_CT`, `ERR_SECONDARY_SCREENSHOT_ONLY`, `ERR_BATCH_EFFECT_HIGH`, `ERR_CSV_ID_MISMATCH`, `ERR_DUPLICATE_PATIENT_ACROSS_BATCH` |
 | **`imaging_runner`** | `pseudo_id`, `nifti_path`, `model_ids[]` | `roi_candidates[]` (`roi_id`, `bbox`, `volume_mm3`, `max_diameter_mm`, `mean_hu`, `lobe_label`, `qa_flags[]`, `preview_png`) | `ERR_VRAM_OOM`, `ERR_MODEL_TIMEOUT`, `ERR_EMPTY_MASK`, `ERR_ROI_OUTSIDE_LUNG` |
-| **`roi_refiner`** | `pseudo_id`, `nifti_path`, `seed_xyz`, `hu_range`, `morph_delta_mm`, `lobe_override?` | `updated_roi_id`, `roi_mask_hash`, `volume_mm3`, `max_diameter_mm`, `preview_png` | `ERR_SEED_OUT_OF_BOUNDS`, `ERR_REGION_GROW_EXPLODED`, `ERR_EMPTY_REFINED_MASK` |
+| **`roi_refiner`** | `pseudo_id`, `nifti_path`, `seed_xyz`, `hu_range`, `morph_delta_mm`, `lobe_override?`, `is_target_nodule?` | `updated_roi_id`, `roi_mask_hash`, `volume_mm3`, `max_diameter_mm`, `preview_png` | `ERR_SEED_OUT_OF_BOUNDS`, `ERR_REGION_GROW_EXPLODED`, `ERR_EMPTY_REFINED_MASK` |
 | **`radiomics_runner`** | `cohort_id`, `approved_rois[]`, `params_preset` | `feature_parquet_path`, `feature_count`, `failed_cases[]` | `ERR_MASK_IMAGE_GEOMETRY_MISMATCH`, `ERR_RADIOMICS_FAILED` |
-| **`stats_engine`** | `feature_parquet_path`, `csv_path`, `group_col`, `filters`, `force_override?` | `normality_tests`, `group_tests` (含 `p_raw` 与 `p_fdr`), `patient_cv_auc`, `table1_path`, `figure_paths[]` | `ERR_SAMPLE_SIZE_TOO_SMALL`, `ERR_PATIENT_LEAKAGE_DETECTED`, `ERR_STAT_ASSUMPTION_VIOLATED`, `ERR_MISSING_GROUP_LABEL` |
+| **`stats_engine`** | `feature_parquet_path`, `cohort_csv_path?`, `analysis_mode` (`descriptive` \| `group_compare`), `group_col?`, `target_nodule_policy` (`user_selected` \| `largest_volume`), `filters`, `force_override?` | `descriptive_summary`, `normality_tests?`, `group_tests?` (含 `p_raw` 与 `p_fdr`), `patient_cv_auc?`, `table1_path`, `figure_paths[]` | `ERR_SAMPLE_SIZE_TOO_SMALL`, `ERR_PATIENT_LEAKAGE_DETECTED`, `ERR_STAT_ASSUMPTION_VIOLATED`, `ERR_MISSING_GROUP_LABEL` |
 
 ---
 
@@ -137,9 +139,10 @@ ClinResearch-Agent/
 ### Agent 绝对边界
 - **能做**：意图拆解为结构化分析计划 JSON、推荐 `Model Registry` 模型、将 `ERR_*` 错误码翻译为临床修复建议、在 `chat_explain` 轨引用确定性前置检验事实解释方法学、仅基于确定性 JSON 写客观总结。
 - **严禁**：直接计算或编造任何数值（病例数、p 值、AUC、体积等）；在质控未通过时放行下游；迎合用户错误质疑篡改统计方法；输出任何临床诊断或治疗建议。
+- **隐私硬开关（`PRIVACY_MODE`）**：支持 `LOCAL_ONLY`（医院商业交付默认，底层代码拒绝一切外部 HTTP LLM 调用）与 `HYBRID_DEV`（仅限开发与离线评测期调用 DeepSeek API 作为对照组）。
 
 ### LLM 双模选型（第 5 步离线评测将实测输出五维对比数据）
-- **开发/高上限对照组**：`DeepSeek-Chat (API)`（轻量 API，不占本地 4060 显存）。
+- **开发/高上限对照组（仅 `HYBRID_DEV` 模式可用）**：`DeepSeek-Chat (API)`（轻量 API，不占本地 4060 显存）。
 - **本地离线候选组（适配 `RTX 4060` 8GB 显存，via Ollama）**：
   1. `Qwen2.5-7B-Instruct (Q4_K_M)`（~4.7GB VRAM，中文医学科研指令遵循主选）
   2. `Llama-3.1-8B-Instruct (Q4_K_M)`（~4.9GB VRAM，JSON 工具调用对照组）
