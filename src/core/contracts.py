@@ -116,6 +116,11 @@ class ErrorCode(StrEnum):
     ERR_SURVIVAL_EVENTS_TOO_FEW = "ERR_SURVIVAL_EVENTS_TOO_FEW"
     ERR_INVALID_SURVIVAL_COLUMNS = "ERR_INVALID_SURVIVAL_COLUMNS"
 
+    # v1.3 MPR Viewer, 3D Surface Mesh & Single-Case Seg-QC Report
+    ERR_INVALID_PLANE = "ERR_INVALID_PLANE"
+    ERR_MESH_EMPTY_SURFACE = "ERR_MESH_EMPTY_SURFACE"
+    ERR_SEG_QC_COMPLIANCE_FAILED = "ERR_SEG_QC_COMPLIANCE_FAILED"
+
 
 class ToolResult(BaseModel):
     """Standardized deterministic tool response envelope."""

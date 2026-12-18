@@ -172,6 +172,9 @@ class CacheStore:
             roi_cols = {r["name"] for r in conn.execute("PRAGMA table_info(rois)").fetchall()}
             if "observer_id" not in roi_cols:
                 conn.execute("ALTER TABLE rois ADD COLUMN observer_id TEXT NOT NULL DEFAULT 'primary'")
+            case_cols = {r["name"] for r in conn.execute("PRAGMA table_info(cases)").fetchall()}
+            if "lung_mask_path" not in case_cols:
+                conn.execute("ALTER TABLE cases ADD COLUMN lung_mask_path TEXT")
 
     # --- Cohorts ---
     def create_cohort(
@@ -417,6 +420,7 @@ class CacheStore:
         *,
         imaging_status: str | None = None,
         nifti_path: str | None = None,
+        lung_mask_path: str | None = ...,  # type: ignore[assignment]
         error_code: str | None = ...,  # type: ignore[assignment]
         error_message: str | None = ...,  # type: ignore[assignment]
         active: bool | None = None,
@@ -430,12 +434,13 @@ class CacheStore:
             conn.execute(
                 """
                 UPDATE cases
-                SET imaging_status = ?, nifti_path = ?, error_code = ?, error_message = ?, active = ?, updated_at = ?
+                SET imaging_status = ?, nifti_path = ?, lung_mask_path = ?, error_code = ?, error_message = ?, active = ?, updated_at = ?
                 WHERE case_id = ?
                 """,
                 (
                     imaging_status if imaging_status is not None else d["imaging_status"],
                     nifti_path if nifti_path is not None else d["nifti_path"],
+                    d.get("lung_mask_path") if lung_mask_path is ... else lung_mask_path,
                     d["error_code"] if error_code is ... else error_code,
                     d["error_message"] if error_message is ... else error_message,
                     d["active"] if active is None else int(active),

@@ -41,6 +41,11 @@ from src.tools.imaging_runner import (
     render_slice_preview_png,
     run_imaging_pipeline_for_case,
 )
+from src.tools.mpr_viewer import (
+    get_volume_meta,
+    render_mpr_slice_png,
+    resolve_lung_mask_path,
+)
 from src.tools.radiomics_runner import run_radiomics_extraction
 from src.tools.roi_refiner import refine_roi_from_seed
 from src.tools.stats_engine import run_stats_and_plots
@@ -286,7 +291,13 @@ def create_app(
                         preview_png=cand.get("preview_png"),
                     )
                 store.update_case_status(
-                    cohort_id, batch_id, pid, imaging_status=CaseImagingStatus.IMAGING_DONE.value, error_code=None, error_message=None
+                    cohort_id,
+                    batch_id,
+                    pid,
+                    imaging_status=CaseImagingStatus.IMAGING_DONE.value,
+                    lung_mask_path=res.data.get("lung_mask_path"),
+                    error_code=None,
+                    error_message=None,
                 )
                 completed += 1
             else:
@@ -549,40 +560,95 @@ def create_app(
             raise HTTPException(status_code=404, detail="Case NIfTI not found")
         return {"ok": True, "quality": assess_image_quality(cases[0]["nifti_path"])}
 
+    @app.get("/api/cohorts/{cohort_id}/cases/{pseudo_id}/volume-meta")
+    def get_case_volume_meta(cohort_id: str, pseudo_id: str) -> dict[str, Any]:
+        cases = [c for c in store.list_cases(cohort_id, active_only=False) if c["pseudo_id"] == pseudo_id]
+        if not cases or not cases[0].get("nifti_path"):
+            raise HTTPException(status_code=404, detail="Case NIfTI not found")
+        case_row = cases[0]
+        lung_p = resolve_lung_mask_path(case_row, base_work)
+        rois = store.list_rois(cohort_id, pseudo_id=pseudo_id)
+        return {
+            "ok": True,
+            "meta": get_volume_meta(case_row["nifti_path"], lung_mask_path=lung_p, rois=rois),
+        }
+
     @app.get("/api/cohorts/{cohort_id}/cases/{pseudo_id}/slice")
     def get_case_slice_png(
         cohort_id: str,
         pseudo_id: str,
+        plane: str = "axial",
+        slice_index: int | None = None,
         slice_z: int | None = None,
         roi_id: str | None = None,
         window_width: float = 1500.0,
         window_level: float = -600.0,
-        show_mask: bool = True,
-        mask_alpha: float = 0.55,
+        show_mask: bool | None = None,
+        mask_alpha: float | None = None,
+        show_roi: bool = True,
+        roi_alpha: float = 0.55,
+        show_lung: bool = False,
+        lung_alpha: float = 0.25,
+        lung_labels: str | None = None,
     ) -> FileResponse:
         cases = [c for c in store.list_cases(cohort_id, active_only=False) if c["pseudo_id"] == pseudo_id]
         if not cases or not cases[0].get("nifti_path"):
             raise HTTPException(status_code=404, detail="Case NIfTI not found")
-        nifti_p = cases[0]["nifti_path"]
-        mask_path = None
+        case_row = cases[0]
+        nifti_p = case_row["nifti_path"]
+        lung_p = resolve_lung_mask_path(case_row, base_work)
+        roi_mask_p = None
         if roi_id:
             r = store.get_roi(roi_id)
             if r:
-                mask_path = r["mask_path"]
-        nz = get_nifti_slice_count(nifti_p)
-        cache_tag = f"{pseudo_id}_z{slice_z or 'mid'}_{roi_id or 'none'}_w{int(window_width)}_l{int(window_level)}_m{int(show_mask)}"
+                roi_mask_p = r["mask_path"]
+
+        eff_idx = slice_index if slice_index is not None else slice_z
+        eff_show_roi = show_mask if show_mask is not None else show_roi
+        eff_roi_alpha = mask_alpha if mask_alpha is not None else roi_alpha
+        parsed_lung_labels: set[int] | None = None
+        if lung_labels:
+            parsed_lung_labels = {int(tok.strip()) for tok in lung_labels.split(",") if tok.strip().isdigit()}
+
+        lbl_tag = lung_labels.replace(",", "-") if lung_labels else "all"
+        cache_tag = (
+            f"{pseudo_id}_{plane}_{eff_idx if eff_idx is not None else 'mid'}_"
+            f"{roi_id or 'none'}_w{int(window_width)}_l{int(window_level)}_"
+            f"r{int(eff_show_roi)}_{int(eff_roi_alpha * 100)}_"
+            f"g{int(show_lung)}_{int(lung_alpha * 100)}_{lbl_tag}"
+        )
         out_png = base_work / "previews" / cohort_id / f"{cache_tag}.png"
-        render_slice_preview_png(
+        res = render_mpr_slice_png(
             nifti_p,
-            mask_path,
             out_png,
-            slice_z=slice_z,
+            plane=plane,
+            slice_index=eff_idx,
             window_width=window_width,
             window_level=window_level,
-            show_mask=show_mask,
-            mask_alpha=mask_alpha,
+            lung_mask_path=lung_p,
+            roi_mask_path=roi_mask_p,
+            show_lung=show_lung,
+            lung_alpha=lung_alpha,
+            lung_labels=parsed_lung_labels,
+            show_roi=eff_show_roi,
+            roi_alpha=eff_roi_alpha,
         )
-        return FileResponse(str(out_png), media_type="image/png", headers={"X-Slice-Count": str(nz)})
+        if not res.ok:
+            raise HTTPException(
+                status_code=400,
+                detail={"error_code": res.error_code.value if res.error_code else None, "message": res.message},
+            )
+        shape_str = ",".join(str(x) for x in res.data["shape"])
+        return FileResponse(
+            str(out_png),
+            media_type="image/png",
+            headers={
+                "X-Slice-Count": str(res.data["slice_count"]),
+                "X-Volume-Shape": shape_str,
+                "X-Plane": res.data["plane"],
+                "X-Slice-Index": str(res.data["slice_index"]),
+            },
+        )
 
     @app.post("/api/cohorts/{cohort_id}/rois/{roi_id}/review")
     def review_roi(cohort_id: str, roi_id: str, req: ROIReviewReq, x_user_role: str | None = Header(default="PI")) -> dict[str, Any]:
