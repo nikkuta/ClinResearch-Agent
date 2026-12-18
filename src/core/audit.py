@@ -181,7 +181,7 @@ def export_reproducible_bundle(
         "qc_excluded_cases.csv": excluded_csv,
     }
 
-    if table1_src.exists():
+    if table1_src.is_file():
         pii_cols = _scan_csv_for_pii(table1_src)
         if pii_cols:
             return ToolResult(
@@ -191,7 +191,7 @@ def export_reproducible_bundle(
             )
         bundle_files["table1_baseline.csv"] = table1_src
 
-    if stats_json_src.exists():
+    if stats_json_src.is_file():
         bundle_files["stats_results.json"] = stats_json_src
     else:
         fallback_stats = stage_dir / "stats_results.json"
@@ -252,6 +252,75 @@ def export_reproducible_bundle(
         if fc_png.exists():
             bundle_files[f"figures/{fc_png.name}"] = fc_png
 
+    # 6. v1.3 Deliverables: Single-case Seg-QC HTML reports & pure-CPU 3D .stl surface meshes for approved target ROIs
+    from src.core.contracts import ROIStatus
+    from src.tools.mesh_exporter import extract_case_surface_meshes
+    from src.tools.seg_qc_report import generate_seg_qc_html_report
+
+    case_by_pid = {c["pseudo_id"]: c for c in cases}
+    approved_rois = [r for r in store.list_rois(cohort_id) if r.get("status") == ROIStatus.APPROVED.value]
+    target_rois_by_pid: dict[str, dict[str, Any]] = {}
+    for r in approved_rois:
+        pid = r["pseudo_id"]
+        prev = target_rois_by_pid.get(pid)
+        if prev is None:
+            target_rois_by_pid[pid] = r
+        elif r.get("is_target_nodule") and not prev.get("is_target_nodule"):
+            target_rois_by_pid[pid] = r
+        elif bool(r.get("is_target_nodule")) == bool(prev.get("is_target_nodule")) and float(r.get("volume_mm3", 0)) > float(prev.get("volume_mm3", 0)):
+            target_rois_by_pid[pid] = r
+
+    seg_qc_count = 0
+    stl_count = 0
+    truncated_roi_ids: list[str] = []
+    for pid, roi in sorted(target_rois_by_pid.items()):
+        c_row = case_by_pid.get(pid)
+        if not c_row or not c_row.get("nifti_path"):
+            continue
+        nifti_p = Path(c_row["nifti_path"])
+        mask_p = Path(roi["mask_path"])
+        if not nifti_p.exists() or not mask_p.exists():
+            continue
+        lung_p_str = c_row.get("lung_mask_path")
+        lung_p = Path(lung_p_str) if lung_p_str and Path(lung_p_str).exists() else None
+
+        qc_res = generate_seg_qc_html_report(
+            nifti_path=nifti_p,
+            mask_path=mask_p,
+            output_dir=stage_dir / "qc_reports_stage",
+            pseudo_id=pid,
+            roi_id=roi["roi_id"],
+            roi_mask_hash=roi.get("roi_mask_hash", ""),
+            lobe_label=roi.get("lobe_label", "UNKNOWN"),
+            lung_mask_path=lung_p,
+        )
+        if qc_res.ok:
+            hp = Path(qc_res.data["html_path"])
+            jp = Path(qc_res.data["json_path"])
+            if hp.exists():
+                bundle_files[f"qc_reports/{hp.name}"] = hp
+                seg_qc_count += 1
+            if jp.exists():
+                bundle_files[f"qc_reports/{jp.name}"] = jp
+            if qc_res.data.get("has_truncation"):
+                truncated_roi_ids.append(roi["roi_id"])
+
+        mesh_res = extract_case_surface_meshes(
+            nifti_path=nifti_p,
+            output_dir=stage_dir / "meshes_stage",
+            pseudo_id=pid,
+            roi_id=roi["roi_id"],
+            roi_mask_path=mask_p,
+            lung_mask_path=lung_p,
+            include_lung=(lung_p is not None),
+        )
+        if mesh_res.ok:
+            for sp_str in mesh_res.data.get("stl_paths", {}).values():
+                sp = Path(sp_str)
+                if sp.exists():
+                    bundle_files[f"meshes/{sp.name}"] = sp
+                    stl_count += 1
+
     # Zero-PII scan on generated CSVs
     for rel, path in bundle_files.items():
         if rel.endswith(".csv"):
@@ -309,6 +378,11 @@ def export_reproducible_bundle(
             "has_survival_analysis": bool(mod_res.get("survival")) if mod_res else False,
             "manuscript_generated": bool(ms_res.ok),
             "flowchart_generated": bool(ms_res.ok),
+        },
+        "v13_viewer_and_seg_qc": {
+            "seg_qc_report_count": seg_qc_count,
+            "stl_mesh_count": stl_count,
+            "truncated_roi_ids": truncated_roi_ids,
         },
         "file_checksums": file_checksums,
         "reproducible_archived": True,

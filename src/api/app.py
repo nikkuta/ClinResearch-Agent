@@ -733,6 +733,86 @@ def create_app(
         stl_p = Path(res.data["stl_paths"][target])
         return FileResponse(str(stl_p), media_type="application/octet-stream", filename=stl_p.name)
 
+    @app.post("/api/cohorts/{cohort_id}/cases/{pseudo_id}/seg-qc-report")
+    def generate_case_seg_qc_report(
+        cohort_id: str,
+        pseudo_id: str,
+        roi_id: str | None = None,
+    ) -> dict[str, Any]:
+        from src.tools.seg_qc_report import generate_seg_qc_html_report
+
+        cases = [c for c in store.list_cases(cohort_id, active_only=False) if c["pseudo_id"] == pseudo_id]
+        if not cases or not cases[0].get("nifti_path"):
+            raise HTTPException(status_code=404, detail="Case NIfTI not found")
+        case_row = cases[0]
+        lung_p = resolve_lung_mask_path(case_row, base_work)
+
+        roi = store.get_roi(roi_id) if roi_id else None
+        if roi is None:
+            case_rois = store.list_rois(cohort_id, pseudo_id=pseudo_id)
+            if not case_rois:
+                raise HTTPException(status_code=404, detail="No ROI found for case")
+            roi = next((r for r in case_rois if r.get("is_target_nodule")), case_rois[0])
+
+        res = generate_seg_qc_html_report(
+            nifti_path=case_row["nifti_path"],
+            mask_path=roi["mask_path"],
+            output_dir=base_work / "qc_reports" / cohort_id,
+            pseudo_id=pseudo_id,
+            roi_id=roi["roi_id"],
+            roi_mask_hash=roi.get("roi_mask_hash", ""),
+            lobe_label=roi.get("lobe_label", "UNKNOWN"),
+            lung_mask_path=lung_p,
+        )
+        payload = res.model_dump()
+        if res.ok:
+            payload["data"]["html_url"] = (
+                f"/api/cohorts/{cohort_id}/cases/{pseudo_id}/seg-qc-report/html?roi_id={roi['roi_id']}"
+            )
+        return payload
+
+    @app.get("/api/cohorts/{cohort_id}/cases/{pseudo_id}/seg-qc-report/html")
+    def get_case_seg_qc_report_html(
+        cohort_id: str,
+        pseudo_id: str,
+        roi_id: str | None = None,
+    ) -> HTMLResponse:
+        from src.tools.seg_qc_report import generate_seg_qc_html_report
+
+        cases = [c for c in store.list_cases(cohort_id, active_only=False) if c["pseudo_id"] == pseudo_id]
+        if not cases or not cases[0].get("nifti_path"):
+            raise HTTPException(status_code=404, detail="Case NIfTI not found")
+        case_row = cases[0]
+        lung_p = resolve_lung_mask_path(case_row, base_work)
+
+        roi = store.get_roi(roi_id) if roi_id else None
+        if roi is None:
+            case_rois = store.list_rois(cohort_id, pseudo_id=pseudo_id)
+            if not case_rois:
+                raise HTTPException(status_code=404, detail="No ROI found for case")
+            roi = next((r for r in case_rois if r.get("is_target_nodule")), case_rois[0])
+
+        out_dir = base_work / "qc_reports" / cohort_id
+        html_p = out_dir / f"{pseudo_id}_{roi['roi_id']}_分割质控报告.html"
+        if not html_p.exists():
+            res = generate_seg_qc_html_report(
+                nifti_path=case_row["nifti_path"],
+                mask_path=roi["mask_path"],
+                output_dir=out_dir,
+                pseudo_id=pseudo_id,
+                roi_id=roi["roi_id"],
+                roi_mask_hash=roi.get("roi_mask_hash", ""),
+                lobe_label=roi.get("lobe_label", "UNKNOWN"),
+                lung_mask_path=lung_p,
+            )
+            if not res.ok:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"error_code": res.error_code.value if res.error_code else None, "message": res.message},
+                )
+            html_p = Path(res.data["html_path"])
+        return HTMLResponse(content=html_p.read_text(encoding="utf-8"))
+
     @app.post("/api/cohorts/{cohort_id}/rois/{roi_id}/review")
     def review_roi(cohort_id: str, roi_id: str, req: ROIReviewReq, x_user_role: str | None = Header(default="PI")) -> dict[str, Any]:
         role = _parse_role(x_user_role)
