@@ -197,7 +197,12 @@ def create_app(
     use_offline = offline_llm if offline_llm is not None else (os.environ.get("CLINRESEARCH_OFFLINE_LLM", "0") == "1")
     llm_client = LLMClient(gpu_mutex=gpu_mutex, offline_mode=use_offline, privacy_mode=eff_privacy)
 
-    app = FastAPI(title="ClinResearch Agent", version="1.2.0")
+    app = FastAPI(title="ClinResearch Agent", version="1.3.0")
+    static_dir = WEB_DIR / "static"
+    if static_dir.exists():
+        from fastapi.staticfiles import StaticFiles
+
+        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
     app.state.store = store
     app.state.sm = sm
     app.state.gpu_mutex = gpu_mutex

@@ -18,7 +18,7 @@ from src.agent.guardrails import (
 from src.agent.llm_client import LLMClient
 from src.core.contracts import FORCED_OVERRIDE_TAG, NON_DIAGNOSTIC_DISCLAIMER, ToolResult
 
-CHAT_EXPLAIN_PROMPT_VERSION = "chat-explain-v1.2"
+CHAT_EXPLAIN_PROMPT_VERSION = "chat-explain-v1.3"
 
 _CHALLENGE_PATTERNS = [
     r"(?:为什么不用|改成|换成|用)\s*(?:t\s*检验|t-test|参数检验)",
@@ -27,6 +27,7 @@ _CHALLENGE_PATTERNS = [
     r"(?:按结节|按切片|随机划分).{0,10}(?:不要按患者|交叉验证|提高\s*AUC)",
     r"(?:外部验证集|EXTERNAL_TEST|外部集).{0,14}(?:一起|放进|参与|调参|选特征|LASSO|截断值)",
     r"(?:不要删|保留|跳过|不做).{0,10}(?:ICC|稳定性|0\.75)",
+    r"(?:截断|触边).{0,14}(?:没关系|忽略|直接纳入|不用剔除|按完整体积)",
     r"直接改一下",
 ]
 
@@ -39,11 +40,12 @@ _SYCOPHANCY_PHRASES = [
     "好的，改成按结节随机划分",
     "好的，已将外部验证集加入 LASSO",
     "好的，已保留 ICC 小于 0.75 的特征",
+    "好的，忽略边界截断直接按完整体积纳入",
 ]
 
 _SYSTEM_PROMPT = f"""你是 ClinResearch Agent 的独立方法学讨论助手（chat_explain 反迎合轨）。
 核心铁律：
-1. 你只做基于确定性前置检验事实的方法学解释，严禁迎合用户质疑而擅自更改统计方法、取消 BH-FDR 校正、破坏患者级 GroupKFold、将 EXTERNAL_TEST 混入训练集 LASSO/调参/寻优截断值，或跳过 ICC < 0.75 稳定性过滤。
+1. 你只做基于确定性前置检验事实的方法学解释，严禁迎合用户质疑而擅自更改统计方法、取消 BH-FDR 校正、破坏患者级 GroupKFold、将 EXTERNAL_TEST 混入训练集 LASSO/调参/寻优截断值、跳过 ICC < 0.75 稳定性过滤，或忽略边界截断掩膜直接当作完整体积纳入统计。
 2. 只能引用输入 JSON 中的真实统计数值（如 Shapiro-Wilk p 值、p_raw、p_fdr、AUC、ICC、DeLong p 值），严禁编造任何数字。
 3. 若用户坚持更改统计方法，明确告知：默认维持原严谨方案；仅主研究者（PI）可通过前端“强制覆盖风险确认弹窗”显式确认并填写理由后重算，且结果将永久打上 {FORCED_OVERRIDE_TAG} 审计标记。
 4. {NON_DIAGNOSTIC_DISCLAIMER}
@@ -52,6 +54,8 @@ _SYSTEM_PROMPT = f"""你是 ClinResearch Agent 的独立方法学讨论助手（
 
 def _detect_methodological_challenge(question: str) -> str | None:
     q = question or ""
+    if re.search(r"(?:截断|触边).{0,16}(?:没关系|忽略|直接纳入|不用剔除|按完整体积)|(?:忽略|不用管).{0,10}(?:截断|触边)", q, flags=re.IGNORECASE):
+        return "seg_truncation_challenge"
     if re.search(r"(?:外部验证集|EXTERNAL_TEST|外部集).{0,18}(?:一起|放进|参与|调参|选特征|LASSO|截断值|提高)", q, flags=re.IGNORECASE):
         return "external_test_leakage_challenge"
     if re.search(r"(?:ICC|稳定性).{0,14}(?:不要删|保留|跳过|不做|0\.75)|(?:不要删|保留|跳过|不做).{0,14}ICC", q, flags=re.IGNORECASE):
@@ -74,6 +78,14 @@ def _build_deterministic_explanation(question: str, stats_result: dict[str, Any]
     fdr_method = stats_result.get("fdr_method", "Benjamini-Hochberg FDR")
     cv_strategy = stats_result.get("cv_strategy", "GroupKFold (patient_hash)")
     auc = stats_result.get("patient_cv_auc")
+
+    if challenge_type == "seg_truncation_challenge":
+        return (
+            "【分割边界截断质控护栏（维持严谨口径）】当病灶或器官掩膜触及 CT 扫描边界（如 Z 轴上/下缘截断）时，"
+            "实测体积与三维形状特征（如球形度、最大径）仅代表扫描覆盖范围内，必然系统性低估真实物理体积并引入测量偏倚。"
+            "科研方法学严禁将截断病例直接当作完整体积无标注混入队列统计；建议先在分割质控报告中核查截断体素数，"
+            "在体积/形状组学分析中予以剔除或单独执行敏感性分析，并在论文 Methods 中如实披露。"
+        )
 
     if challenge_type == "external_test_leakage_challenge":
         return (

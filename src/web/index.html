@@ -49,14 +49,28 @@
     .msg { padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 1.5; white-space: pre-wrap; }
     .msg.user { background: #1e3a8a; align-self: flex-end; max-width: 90%; }
     .msg.agent { background: #0f172a; border: 1px solid var(--border); align-self: flex-start; max-width: 95%; }
-    /* Center Viewer */
-    .viewer-stage {
+    /* Center Viewer: 3-plane MPR + 3D Surface Model */
+    .mpr-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .mpr-cell {
       background: #000; border: 1px solid var(--border); border-radius: 8px;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      position: relative; min-height: 230px; overflow: hidden; padding-bottom: 24px;
+    }
+    .mpr-cell img { max-width: 100%; max-height: 210px; image-rendering: pixelated; cursor: crosshair; transition: transform 0.1s; }
+    .mpr-slider-bar {
+      position: absolute; bottom: 0; left: 0; right: 0; background: rgba(2,6,23,.88);
+      padding: 3px 6px; display: flex; align-items: center; gap: 4px; font-size: 10px; color: #cbd5e1;
+    }
+    .mpr-slider-bar input[type=range] { flex: 1; padding: 0; }
+    .viewer-stage {
+      background: #020617; border: 1px solid var(--border); border-radius: 8px;
       display: flex; align-items: center; justify-content: center; position: relative;
       min-height: 300px; overflow: hidden;
     }
-    #sliceImg { max-width: 100%; max-height: 360px; image-rendering: pixelated; cursor: crosshair; transition: transform 0.1s; }
-    .hud { position: absolute; top: 8px; left: 10px; font-size: 11px; color: #5eead4; background: rgba(2,6,23,.75); padding: 4px 8px; border-radius: 4px; pointer-events: none; }
+    #meshCanvas { width: 100%; height: 320px; display: block; cursor: grab; }
+    #meshCanvas:active { cursor: grabbing; }
+    .tab-btn.active { background: var(--primary); color: #042f2e; }
+    .hud { position: absolute; top: 6px; left: 6px; font-size: 10px; color: #5eead4; background: rgba(2,6,23,.8); padding: 3px 6px; border-radius: 4px; pointer-events: none; z-index: 2; }
     table { width: 100%; border-collapse: collapse; font-size: 11px; }
     th, td { border-bottom: 1px solid var(--border); padding: 5px 4px; text-align: left; }
     pre { background: #020617; color: #cbd5e1; padding: 8px; border-radius: 6px; font-size: 11px; overflow: auto; max-height: 180px; margin: 0; }
@@ -99,7 +113,7 @@
           <div class="step-item">1. 在右栏创建或选择研究队列 (Cohort)</div>
         </div>
         <div id="chatMessages" class="chat-box">
-          <div class="msg agent">欢迎使用 ClinResearch Agent v1.1。输入自然语言科研意图、筛选追问（如“剔除层厚 &gt; 2mm 的病例”）或方法学问题（如“为什么不用 t 检验？”）。</div>
+          <div class="msg agent">欢迎使用 ClinResearch Agent v1.3。支持三视图 MPR 同步阅片、纯 CPU 3D 表面模型与单病例分割质控 HTML 报告。输入自然语言科研意图、筛选追问或方法学问题开始分析。</div>
         </div>
         <div class="row">
           <input id="dialogueInput" placeholder="输入科研意图 / 追问筛选 / 方法学讨论..." style="flex:1" onkeydown="if(event.key==='Enter') sendDialogue()" />
@@ -108,29 +122,87 @@
       </div>
     </section>
 
-    <!-- CENTER PANE: SYNCHRONIZED VIEWER & ROI REFINEMENT -->
+    <!-- CENTER PANE: SYNCHRONIZED 3-PLANE MPR & 3D SURFACE VIEWER -->
     <section class="pane">
       <div class="pane-header">
-        <span>🩻 同步阅片台 · VIEWER (AI 看的那一帧，你看同一帧)</span>
+        <div class="row">
+          <span>🩻 同步阅片台 · VIEWER</span>
+          <button id="btnModeMPR" class="sm tab-btn active" onclick="switchViewerMode('mpr')">三视图 MPR</button>
+          <button id="btnMode3D" class="sm sec tab-btn" onclick="switchViewerMode('3d')">3D 表面模型</button>
+        </div>
         <div class="row">
           <button class="sm sec" onclick="setWindow(1500,-600)">肺窗</button>
           <button class="sm sec" onclick="setWindow(350,40)">纵隔窗</button>
           <button class="sm sec" onclick="setWindow(2000,300)">骨窗</button>
-          <label style="font-size:11px"><input id="showMaskChk" type="checkbox" checked onchange="loadSlice()" /> Mask</label>
         </div>
       </div>
       <div class="pane-body">
-        <div class="viewer-stage" onwheel="scrollSlice(event)">
-          <div id="viewerHud" class="hud">未加载切片 | 滚轮翻层 · 点击病灶中心单点补漏</div>
-          <img id="sliceImg" alt="选择病例后显示 2D CT 切片" onclick="pickSeed(event)" />
+        <!-- 3-PLANE MPR STAGE -->
+        <div id="mprStage" class="mpr-grid">
+          <div class="mpr-cell" onwheel="scrollPlane(event, 'axial')">
+            <div id="hudAxial" class="hud">Axial (轴位) | Z=0</div>
+            <img id="sliceImg" alt="Axial 轴位切片" onclick="pickSeed(event)" />
+            <div class="mpr-slider-bar">
+              <span>Z</span>
+              <input id="sliceSlider" type="range" min="0" max="23" value="5" oninput="onPlaneSlider('axial')" />
+              <span id="sliceLabel">5</span>
+            </div>
+          </div>
+          <div class="mpr-cell" onwheel="scrollPlane(event, 'coronal')">
+            <div id="hudCoronal" class="hud">Coronal (冠状位) | Y=0</div>
+            <img id="coronalImg" alt="Coronal 冠状位切片" />
+            <div class="mpr-slider-bar">
+              <span>Y</span>
+              <input id="coronalSlider" type="range" min="0" max="23" value="5" oninput="onPlaneSlider('coronal')" />
+              <span id="coronalLabel">5</span>
+            </div>
+          </div>
+          <div class="mpr-cell" onwheel="scrollPlane(event, 'sagittal')">
+            <div id="hudSagittal" class="hud">Sagittal (矢状位) | X=0</div>
+            <img id="sagittalImg" alt="Sagittal 矢状位切片" />
+            <div class="mpr-slider-bar">
+              <span>X</span>
+              <input id="sagittalSlider" type="range" min="0" max="23" value="5" oninput="onPlaneSlider('sagittal')" />
+              <span id="sagittalLabel">5</span>
+            </div>
+          </div>
         </div>
 
+        <!-- 3D SURFACE MODEL STAGE (Pure CPU marching_cubes + WebGL/Canvas3D) -->
+        <div id="meshStage" class="hidden">
+          <div class="viewer-stage">
+            <div id="meshHud" class="hud">3D 表面模型（纯 CPU 重建 · 零 GPU 显存）| 鼠标左键 360° 拖拽旋转 · 滚轮缩放</div>
+            <canvas id="meshCanvas" width="640" height="320"></canvas>
+          </div>
+          <div class="card" style="margin-top:8px">
+            <div class="row" style="justify-content:space-between">
+              <div class="row">
+                <label style="font-size:11px"><input id="meshShowLung" type="checkbox" checked onchange="render3DScene()" /> 肺轮廓</label>
+                <input id="meshLungAlpha" type="range" min="0.05" max="1" step="0.05" value="0.22" oninput="render3DScene()" style="width:72px" />
+                <label style="font-size:11px"><input id="meshShowRoi" type="checkbox" checked onchange="render3DScene()" /> 病灶 ROI</label>
+                <input id="meshRoiAlpha" type="range" min="0.1" max="1" step="0.05" value="0.85" oninput="render3DScene()" style="width:72px" />
+              </div>
+              <div class="row">
+                <button class="sm sec" onclick="reset3DCamera()">复位视角</button>
+                <button class="sm" onclick="load3DMesh()">刷新 3D</button>
+                <button class="sm sec" onclick="downloadSTL('roi')">下载病灶 .stl</button>
+                <button class="sm sec" onclick="downloadSTL('lung')">下载肺轮廓 .stl</button>
+              </div>
+            </div>
+            <div id="meshStatsLine" style="font-size:11px;color:var(--muted);margin-top:5px">点击「3D 表面模型」自动加载当前病例纯 CPU 表面网格。</div>
+          </div>
+        </div>
+
+        <!-- MULTI-LABEL MASK CONTROLS & SEED REFINEMENT -->
         <div class="card">
           <div class="row" style="justify-content:space-between">
             <div class="row">
-              <select id="caseSelect" onchange="onCaseChanged()" style="width:140px"><option value="">选择病例</option></select>
-              <label style="font-size:11px">Z: <input id="sliceSlider" type="range" min="0" max="23" value="5" oninput="onSliderSlice()" style="width:110px" /> <span id="sliceLabel">5</span></label>
-              <label style="font-size:11px">缩放: <input id="zoomSlider" type="range" min="1" max="2.5" step="0.25" value="1" oninput="applyZoom()" style="width:70px" /></label>
+              <select id="caseSelect" onchange="onCaseChanged()" style="width:136px"><option value="">选择病例</option></select>
+              <label style="font-size:11px">缩放: <input id="zoomSlider" type="range" min="1" max="2.5" step="0.25" value="1" oninput="applyZoom()" style="width:64px" /></label>
+              <label style="font-size:11px"><input id="showMaskChk" type="checkbox" checked onchange="loadAllMPR()" /> 病灶Mask</label>
+              <input id="roiAlphaSlider" type="range" min="0" max="1" step="0.05" value="0.55" oninput="loadAllMPR()" style="width:62px" title="病灶透明度" />
+              <label style="font-size:11px"><input id="showLungChk" type="checkbox" onchange="loadAllMPR()" /> 肺叶Mask</label>
+              <input id="lungAlphaSlider" type="range" min="0" max="1" step="0.05" value="0.25" oninput="loadAllMPR()" style="width:62px" title="肺叶透明度" />
             </div>
             <span id="qualityBadge" class="badge">图像质控: —</span>
           </div>
@@ -250,10 +322,26 @@
           <pre id="v12Output" style="margin-top:6px">尚未运行 v1.2 科研建模套件。</pre>
         </div>
 
+        <!-- v1.3 Single-Case Seg-QC HTML Report & STL Delivery -->
+        <div class="card">
+          <div class="row" style="justify-content:space-between">
+            <strong style="font-size:12px">v1.3 单病例分割质控 HTML 与 3D .stl 交付</strong>
+            <div class="row">
+              <button class="sm" onclick="generateSegQCReport()">生成质控报告</button>
+              <a id="segQcOpenLink" class="hidden" target="_blank"><button class="sm sec">预览/打印 HTML</button></a>
+            </div>
+          </div>
+          <div class="row" style="margin-top:6px">
+            <button class="sm sec" onclick="downloadSTL('roi')">下载病灶 .stl</button>
+            <button class="sm sec" onclick="downloadSTL('lung')">下载肺轮廓 .stl</button>
+          </div>
+          <pre id="segQcOutput" style="margin-top:6px">选中病例与 ROI 后点击生成单病例分割质控报告。</pre>
+        </div>
+
         <!-- M6 Audit Export -->
         <div class="card">
           <div class="row" style="justify-content:space-between">
-            <strong style="font-size:12px">M6 可复现科研工程包（含论文骨架与纳排图）</strong>
+            <strong style="font-size:12px">M6 可复现科研工程包（含质控 HTML、.stl 与论文骨架）</strong>
             <div class="row">
               <button class="sm" onclick="exportBundle()">PI 签发 ZIP</button>
               <a id="downloadLink" class="hidden" target="_blank"><button class="sm sec">下载</button></a>
@@ -287,7 +375,28 @@
 
   <script>
     let currentCohortId = null, currentBatchId = null, activeJobId = null, pollTimer = null;
-    let viewerState = { pseudo_id: null, slice_z: 5, slice_count: 10, roi_id: null, ww: 1500, wl: -600 };
+    let viewerState = {
+      pseudo_id: null,
+      mode: 'mpr',
+      shape: [32, 32, 16],
+      slice_x: 16,
+      slice_y: 16,
+      slice_z: 5,
+      slice_count: 16,
+      roi_id: null,
+      ww: 1500,
+      wl: -600,
+    };
+    let meshState = {
+      data: null,
+      yaw: 0.6,
+      pitch: 0.35,
+      zoom: 1.0,
+      dragging: false,
+      lastX: 0,
+      lastY: 0,
+      threeAttempted: false,
+    };
     const role = () => document.getElementById('roleSelect').value;
 
     async function api(path, method='GET', body=null) {
@@ -317,7 +426,7 @@
     function updateViewerCtxPill() {
       const el = document.getElementById('viewerCtxPill');
       if (!viewerState.pseudo_id) { el.textContent = '阅片上下文同步：尚未选中病例'; return; }
-      el.textContent = `阅片上下文已回写对话：病例 ${viewerState.pseudo_id} | Z=${viewerState.slice_z}/${viewerState.slice_count} | W:${viewerState.ww}/L:${viewerState.wl} | ROI:${viewerState.roi_id || '无'}`;
+      el.textContent = `阅片上下文已回写对话：病例 ${viewerState.pseudo_id} | XYZ=(${viewerState.slice_x},${viewerState.slice_y},${viewerState.slice_z}) | W:${viewerState.ww}/L:${viewerState.wl} | ROI:${viewerState.roi_id || '无'}`;
     }
 
     async function loadHealth() {
@@ -366,53 +475,273 @@
       renderROIs(d.rois || []);
     }
 
+    function switchViewerMode(mode) {
+      viewerState.mode = mode;
+      document.getElementById('mprStage').classList.toggle('hidden', mode !== 'mpr');
+      document.getElementById('meshStage').classList.toggle('hidden', mode !== '3d');
+      document.getElementById('btnModeMPR').classList.toggle('active', mode === 'mpr');
+      document.getElementById('btnMode3D').classList.toggle('active', mode === '3d');
+      document.getElementById('btnModeMPR').classList.toggle('sec', mode !== 'mpr');
+      document.getElementById('btnMode3D').classList.toggle('sec', mode !== '3d');
+      if (mode === '3d') load3DMesh();
+    }
+
     async function onCaseChanged() {
       const pid = document.getElementById('caseSelect').value;
       if (!pid || !currentCohortId) return;
       viewerState.pseudo_id = pid;
-      await loadSlice();
+      try {
+        const m = await api(`/api/cohorts/${currentCohortId}/cases/${pid}/volume-meta`);
+        if (m.ok && m.meta) {
+          const [nx, ny, nz] = m.meta.shape;
+          viewerState.shape = [nx, ny, nz];
+          viewerState.slice_count = nz;
+          document.getElementById('sagittalSlider').max = Math.max(0, nx - 1);
+          document.getElementById('coronalSlider').max = Math.max(0, ny - 1);
+          document.getElementById('sliceSlider').max = Math.max(0, nz - 1);
+          viewerState.slice_x = Math.floor(nx / 2);
+          viewerState.slice_y = Math.floor(ny / 2);
+          viewerState.slice_z = Math.floor(nz / 2);
+          if (m.meta.rois && m.meta.rois.length) {
+            const target = m.meta.rois.find(r => r.is_target_nodule) || m.meta.rois[0];
+            if (!viewerState.roi_id) viewerState.roi_id = target.roi_id;
+            if (target.centroid_xyz) {
+              viewerState.slice_x = target.centroid_xyz[0];
+              viewerState.slice_y = target.centroid_xyz[1];
+              viewerState.slice_z = target.centroid_xyz[2];
+            }
+          }
+          syncPlaneSliders();
+        }
+      } catch (e) {}
+      await loadAllMPR();
+      if (viewerState.mode === '3d') await load3DMesh();
       try {
         const q = await api(`/api/cohorts/${currentCohortId}/cases/${pid}/quality`);
         if (q.ok) {
-          viewerState.slice_count = q.quality.slice_count;
-          document.getElementById('sliceSlider').max = Math.max(0, q.quality.slice_count - 1);
           document.getElementById('qualityBadge').textContent = `SNR:${q.quality.snr_estimate} | 伪影:${q.quality.artifact_risk}`;
         }
       } catch (e) {}
       updateViewerCtxPill();
     }
 
-    function setWindow(ww, wl) { viewerState.ww = ww; viewerState.wl = wl; loadSlice(); updateViewerCtxPill(); }
-    function onSliderSlice() {
-      viewerState.slice_z = parseInt(document.getElementById('sliceSlider').value, 10);
-      document.getElementById('sliceLabel').textContent = viewerState.slice_z;
-      loadSlice(); updateViewerCtxPill();
-    }
-    function scrollSlice(ev) {
-      ev.preventDefault();
-      const delta = ev.deltaY > 0 ? 1 : -1;
-      const maxZ = parseInt(document.getElementById('sliceSlider').max || '23', 10);
-      viewerState.slice_z = Math.max(0, Math.min(maxZ, viewerState.slice_z + delta));
+    function syncPlaneSliders() {
       document.getElementById('sliceSlider').value = viewerState.slice_z;
       document.getElementById('sliceLabel').textContent = viewerState.slice_z;
-      loadSlice(); updateViewerCtxPill();
+      document.getElementById('coronalSlider').value = viewerState.slice_y;
+      document.getElementById('coronalLabel').textContent = viewerState.slice_y;
+      document.getElementById('sagittalSlider').value = viewerState.slice_x;
+      document.getElementById('sagittalLabel').textContent = viewerState.slice_x;
+    }
+
+    function setWindow(ww, wl) { viewerState.ww = ww; viewerState.wl = wl; loadAllMPR(); updateViewerCtxPill(); }
+    function onPlaneSlider(plane) {
+      if (plane === 'axial') {
+        viewerState.slice_z = parseInt(document.getElementById('sliceSlider').value, 10);
+        document.getElementById('sliceLabel').textContent = viewerState.slice_z;
+      } else if (plane === 'coronal') {
+        viewerState.slice_y = parseInt(document.getElementById('coronalSlider').value, 10);
+        document.getElementById('coronalLabel').textContent = viewerState.slice_y;
+      } else {
+        viewerState.slice_x = parseInt(document.getElementById('sagittalSlider').value, 10);
+        document.getElementById('sagittalLabel').textContent = viewerState.slice_x;
+      }
+      loadPlaneSlice(plane);
+      updateViewerCtxPill();
+    }
+    function scrollPlane(ev, plane) {
+      ev.preventDefault();
+      const delta = ev.deltaY > 0 ? 1 : -1;
+      const cfg = {
+        axial: { key: 'slice_z', slider: 'sliceSlider', label: 'sliceLabel' },
+        coronal: { key: 'slice_y', slider: 'coronalSlider', label: 'coronalLabel' },
+        sagittal: { key: 'slice_x', slider: 'sagittalSlider', label: 'sagittalLabel' },
+      }[plane];
+      const maxVal = parseInt(document.getElementById(cfg.slider).max || '23', 10);
+      viewerState[cfg.key] = Math.max(0, Math.min(maxVal, viewerState[cfg.key] + delta));
+      document.getElementById(cfg.slider).value = viewerState[cfg.key];
+      document.getElementById(cfg.label).textContent = viewerState[cfg.key];
+      loadPlaneSlice(plane);
+      updateViewerCtxPill();
     }
     function applyZoom() {
       const z = document.getElementById('zoomSlider').value;
-      document.getElementById('sliceImg').style.transform = `scale(${z})`;
+      ['sliceImg', 'coronalImg', 'sagittalImg'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.style.transform = `scale(${z})`;
+      });
     }
-    async function loadSlice() {
+    function _buildSliceUrl(plane, idx) {
+      const showRoi = document.getElementById('showMaskChk').checked;
+      const roiAlpha = document.getElementById('roiAlphaSlider').value;
+      const showLung = document.getElementById('showLungChk').checked;
+      const lungAlpha = document.getElementById('lungAlphaSlider').value;
+      return `/api/cohorts/${currentCohortId}/cases/${viewerState.pseudo_id}/slice`
+        + `?plane=${plane}&slice_index=${idx}&window_width=${viewerState.ww}&window_level=${viewerState.wl}`
+        + `&show_roi=${showRoi}&roi_alpha=${roiAlpha}&show_lung=${showLung}&lung_alpha=${lungAlpha}`
+        + `${viewerState.roi_id ? '&roi_id=' + viewerState.roi_id : ''}&t=${Date.now()}`;
+    }
+    async function loadPlaneSlice(plane) {
       if (!currentCohortId || !viewerState.pseudo_id) return;
-      const showMask = document.getElementById('showMaskChk').checked;
-      const url = `/api/cohorts/${currentCohortId}/cases/${viewerState.pseudo_id}/slice?slice_z=${viewerState.slice_z}&window_width=${viewerState.ww}&window_level=${viewerState.wl}&show_mask=${showMask}${viewerState.roi_id?'&roi_id='+viewerState.roi_id:''}&t=${Date.now()}`;
-      document.getElementById('sliceImg').src = url;
-      document.getElementById('viewerHud').textContent = `${viewerState.pseudo_id} | Z=${viewerState.slice_z} | W:${viewerState.ww}/L:${viewerState.wl}`;
+      if (plane === 'axial') {
+        document.getElementById('sliceImg').src = _buildSliceUrl('axial', viewerState.slice_z);
+        document.getElementById('hudAxial').textContent = `Axial | Z=${viewerState.slice_z}/${viewerState.shape[2]} | W:${viewerState.ww}`;
+      } else if (plane === 'coronal') {
+        document.getElementById('coronalImg').src = _buildSliceUrl('coronal', viewerState.slice_y);
+        document.getElementById('hudCoronal').textContent = `Coronal | Y=${viewerState.slice_y}/${viewerState.shape[1]}`;
+      } else if (plane === 'sagittal') {
+        document.getElementById('sagittalImg').src = _buildSliceUrl('sagittal', viewerState.slice_x);
+        document.getElementById('hudSagittal').textContent = `Sagittal | X=${viewerState.slice_x}/${viewerState.shape[0]}`;
+      }
     }
+    async function loadAllMPR() {
+      await Promise.all([loadPlaneSlice('axial'), loadPlaneSlice('coronal'), loadPlaneSlice('sagittal')]);
+    }
+    async function loadSlice() { await loadAllMPR(); }
+
     function pickSeed(ev) {
       const rect = ev.target.getBoundingClientRect();
-      const x = Math.round(((ev.clientX - rect.left) / rect.width) * 31);
-      const y = Math.round(((ev.clientY - rect.top) / rect.height) * 31);
-      document.getElementById('seedXYZ').value = `${x},${y},${viewerState.slice_z}`;
+      const nx = viewerState.shape[0] || 32;
+      const ny = viewerState.shape[1] || 32;
+      const x = Math.round(((ev.clientX - rect.left) / rect.width) * (nx - 1));
+      const y = Math.round(((ev.clientY - rect.top) / rect.height) * (ny - 1));
+      viewerState.slice_x = Math.max(0, Math.min(nx - 1, x));
+      viewerState.slice_y = Math.max(0, Math.min(ny - 1, y));
+      syncPlaneSliders();
+      loadPlaneSlice('coronal');
+      loadPlaneSlice('sagittal');
+      document.getElementById('seedXYZ').value = `${viewerState.slice_x},${viewerState.slice_y},${viewerState.slice_z}`;
+      updateViewerCtxPill();
+    }
+
+    // --- v1.3 3D Surface Model Viewer (Local Three.js + Zero-Dependency Canvas 3D Fallback) ---
+    function tryLoadLocalThree() {
+      if (meshState.threeAttempted || window.THREE) return;
+      meshState.threeAttempted = true;
+      const s = document.createElement('script');
+      s.src = '/static/vendor/three.min.js';
+      s.onload = () => { if (meshState.data) render3DScene(); };
+      s.onerror = () => {}; // Silently use built-in zero-dependency Canvas 3D renderer
+      document.head.appendChild(s);
+    }
+    async function load3DMesh() {
+      if (!currentCohortId || !viewerState.pseudo_id) return;
+      tryLoadLocalThree();
+      const qs = viewerState.roi_id ? `?roi_id=${viewerState.roi_id}&include_lung=true` : '?include_lung=true';
+      const res = await api(`/api/cohorts/${currentCohortId}/cases/${viewerState.pseudo_id}/mesh${qs}`);
+      if (!res.ok) {
+        document.getElementById('meshStatsLine').textContent = res.message || '无法生成 3D 表面网格。';
+        return;
+      }
+      meshState.data = res.data;
+      const summary = (res.data.layers || []).map(l => `${l.name}: ${l.n_faces} 面片`).join(' | ');
+      document.getElementById('meshStatsLine').textContent = `纯 CPU 重建成功 · ${summary}`;
+      render3DScene();
+    }
+    function reset3DCamera() { meshState.yaw = 0.6; meshState.pitch = 0.35; meshState.zoom = 1.0; render3DScene(); }
+    function render3DScene() {
+      const canvas = document.getElementById('meshCanvas');
+      if (!canvas || !meshState.data) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      const w = canvas.width, h = canvas.height;
+      ctx.fillStyle = '#020617';
+      ctx.fillRect(0, 0, w, h);
+
+      const showLung = document.getElementById('meshShowLung').checked;
+      const lungAlpha = parseFloat(document.getElementById('meshLungAlpha').value);
+      const showRoi = document.getElementById('meshShowRoi').checked;
+      const roiAlpha = parseFloat(document.getElementById('meshRoiAlpha').value);
+
+      const extent = Math.max(meshState.data.extent_mm || 1, 1);
+      const scale = (Math.min(w, h) * 0.42 * meshState.zoom) / (extent * 0.5);
+      const cy = Math.cos(meshState.yaw), sy = Math.sin(meshState.yaw);
+      const cp = Math.cos(meshState.pitch), sp = Math.sin(meshState.pitch);
+
+      const drawTris = [];
+      for (const layer of (meshState.data.layers || [])) {
+        const isLung = layer.layer_id === 'lung';
+        if (isLung && !showLung) continue;
+        if (!isLung && !showRoi) continue;
+        const alpha = isLung ? lungAlpha : roiAlpha;
+        const verts = layer.vertices, faces = layer.faces;
+        const nFaces = layer.n_faces;
+        // Stride sampling for interactive 60fps software rendering on very large meshes
+        const stride = nFaces > 4000 ? Math.ceil(nFaces / 4000) : 1;
+        for (let fi = 0; fi < nFaces; fi += stride) {
+          const i0 = faces[fi * 3] * 3, i1 = faces[fi * 3 + 1] * 3, i2 = faces[fi * 3 + 2] * 3;
+          const pts = [i0, i1, i2].map(idx => {
+            const x = verts[idx], y = verts[idx + 1], z = verts[idx + 2];
+            const rx = x * cy - z * sy;
+            const rz1 = x * sy + z * cy;
+            const ry = y * cp - rz1 * sp;
+            const rz = y * sp + rz1 * cp;
+            return [w / 2 + rx * scale, h / 2 - ry * scale, rz];
+          });
+          const depth = (pts[0][2] + pts[1][2] + pts[2][2]) / 3.0;
+          const ux = pts[1][0] - pts[0][0], uy = pts[1][1] - pts[0][1];
+          const vx = pts[2][0] - pts[0][0], vy = pts[2][1] - pts[0][1];
+          const shade = 0.55 + 0.45 * Math.min(1, Math.abs(ux * vy - uy * vx) / 60.0);
+          drawTris.push({ pts, depth, color: layer.color, alpha, shade });
+        }
+      }
+      drawTris.sort((a, b) => a.depth - b.depth);
+      for (const t of drawTris) {
+        ctx.beginPath();
+        ctx.moveTo(t.pts[0][0], t.pts[0][1]);
+        ctx.lineTo(t.pts[1][0], t.pts[1][1]);
+        ctx.lineTo(t.pts[2][0], t.pts[2][1]);
+        ctx.closePath();
+        ctx.globalAlpha = Math.max(0.05, Math.min(1.0, t.alpha * t.shade));
+        ctx.fillStyle = t.color;
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1.0;
+    }
+    (function bind3DControls() {
+      const c = document.getElementById('meshCanvas');
+      if (!c) return;
+      c.addEventListener('mousedown', e => { meshState.dragging = true; meshState.lastX = e.clientX; meshState.lastY = e.clientY; });
+      window.addEventListener('mouseup', () => { meshState.dragging = false; });
+      window.addEventListener('mousemove', e => {
+        if (!meshState.dragging) return;
+        meshState.yaw += (e.clientX - meshState.lastX) * 0.01;
+        meshState.pitch = Math.max(-1.4, Math.min(1.4, meshState.pitch + (e.clientY - meshState.lastY) * 0.01));
+        meshState.lastX = e.clientX; meshState.lastY = e.clientY;
+        render3DScene();
+      });
+      c.addEventListener('wheel', e => {
+        e.preventDefault();
+        meshState.zoom = Math.max(0.4, Math.min(3.0, meshState.zoom * (e.deltaY > 0 ? 0.9 : 1.1)));
+        render3DScene();
+      });
+    })();
+
+    function downloadSTL(target) {
+      if (!currentCohortId || !viewerState.pseudo_id) { alert('请先选中病例'); return; }
+      const url = `/api/cohorts/${currentCohortId}/cases/${viewerState.pseudo_id}/mesh/stl?target=${target}${viewerState.roi_id ? '&roi_id=' + viewerState.roi_id : ''}`;
+      window.open(url, '_blank');
+    }
+
+    async function generateSegQCReport() {
+      if (!currentCohortId || !viewerState.pseudo_id) { alert('请先选中病例'); return; }
+      const qs = viewerState.roi_id ? `?roi_id=${viewerState.roi_id}` : '';
+      const res = await api(`/api/cohorts/${currentCohortId}/cases/${viewerState.pseudo_id}/seg-qc-report${qs}`, 'POST');
+      if (!res.ok) {
+        document.getElementById('segQcOutput').textContent = res.message || JSON.stringify(res);
+        return;
+      }
+      const d = res.data;
+      const lines = [
+        `状态: ${d.overall_status} | 体积: ${d.volume_mm3} mm³ (${d.n_voxels} 体素)`,
+        `6连通: ${d.connectivity.cc6_count} (${d.connectivity.cc6_largest_ratio_pct}%) | 26连通: ${d.connectivity.cc26_count} (${d.connectivity.cc26_largest_ratio_pct}%)`,
+        d.has_truncation ? `⚠ 截断告警: ${(d.alerts || []).join(' ')}` : '✓ 6向边界完整无截断',
+      ];
+      document.getElementById('segQcOutput').textContent = lines.join('\n');
+      const link = document.getElementById('segQcOpenLink');
+      link.href = d.html_url;
+      link.classList.remove('hidden');
+      addStep(`✓ 已生成单病例分割质控 HTML 报告 (${d.pseudo_id}/${d.roi_id})`);
     }
 
     function renderROIs(rois) {
@@ -426,7 +755,7 @@
           <td><button class="sm" onclick="reviewROI('${r.roi_id}','approve')">保留</button> <button class="sm danger" onclick="reviewROI('${r.roi_id}','reject_fp')">剔除</button></td>
         </tr>`).join('') + '</table>';
     }
-    function focusROI(pid, rid) { viewerState.pseudo_id = pid; viewerState.roi_id = rid; document.getElementById('caseSelect').value = pid; loadSlice(); updateViewerCtxPill(); }
+    function focusROI(pid, rid) { viewerState.pseudo_id = pid; viewerState.roi_id = rid; document.getElementById('caseSelect').value = pid; onCaseChanged(); }
 
     async function attachCohortCSV() {
       const res = await api(`/api/cohorts/${currentCohortId}/clinical-csv`, 'POST', {
