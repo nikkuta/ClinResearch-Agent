@@ -210,3 +210,15 @@ def test_qwen25_14b_profile_and_ollama_num_ctx(monkeypatch: Any) -> None:
     assert captured["payload"]["options"]["num_ctx"] == 8192
     assert captured["timeout"] == 90.0
 
+
+def test_qwen25_14b_api_profile_privacy_guard() -> None:
+    local_only_client = LLMClient(profile_name="qwen25_14b_api", privacy_mode="LOCAL_ONLY")
+    assert local_only_client.provider == "openai_compatible"
+    assert local_only_client.model_name == "Qwen/Qwen2.5-14B-Instruct"
+    assert local_only_client.base_url == "https://api.siliconflow.cn/v1"
+    assert local_only_client.uses_local_gpu is False
+    # External SiliconFlow API must be physically blocked under LOCAL_ONLY
+    blocked = local_only_client.chat(system_prompt="sys", user_prompt="usr")
+    assert blocked["ok"] is False
+    assert blocked["error"] == ErrorCode.ERR_PRIVACY_MODE_BLOCKED.value
+
