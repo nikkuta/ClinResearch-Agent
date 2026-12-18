@@ -1,0 +1,48 @@
+models:
+  - model_id: dcm2niix
+    display_name: "dcm2niix (DICOM 转 3D NIfTI)"
+    version: "1.0.0"
+    modality: "CT"
+    task_type: "preprocess"
+    runtime: "cpu_parallel"
+    est_vram_gb: 0.0
+    est_seconds_per_case: 1.5
+    cli_entrypoint: "builtin:dcm2niix"
+    license: "BSD-3-Clause"
+    description: "将脱敏 DICOM 序列转换为标准 3D NIfTI 体数据。"
+
+  - model_id: totalsegmentator_lung
+    display_name: "TotalSegmentator Lung (--fast)"
+    version: "2.2.0"
+    modality: "CT"
+    task_type: "anatomy_seg"
+    runtime: "gpu_subprocess"
+    est_vram_gb: 3.5
+    est_seconds_per_case: 12.0
+    cli_entrypoint: "src/adapters/totalsegmentator_cli.py"
+    license: "Apache-2.0"
+    description: "全肺与五叶肺解剖分割，提供肺叶标签并辅助过滤肺外假阳。"
+
+  - model_id: monai_lung_nodule
+    display_name: "MONAI Lung Nodule Quant (非诊断)"
+    version: "1.0.0"
+    modality: "CT"
+    task_type: "lesion_seg"
+    runtime: "gpu_subprocess"
+    est_vram_gb: 4.2
+    est_seconds_per_case: 15.0
+    cli_entrypoint: "src/adapters/monai_nodule_cli.py"
+    license: "Apache-2.0"
+    description: "输出候选肺结节 3D Mask 与物理定量指标（严禁输出良恶性定性或临床诊断）。"
+
+  - model_id: pyradiomics_ibsi
+    display_name: "PyRadiomics IBSI 定量特征提取"
+    version: "3.1.0"
+    modality: "CT"
+    task_type: "feature_extract"
+    runtime: "cpu_parallel"
+    est_vram_gb: 0.0
+    est_seconds_per_case: 2.0
+    cli_entrypoint: "builtin:radiomics_runner"
+    license: "BSD-3-Clause"
+    description: "提取形状、一阶统计及 GLCM 纹理等标准组学特征。"

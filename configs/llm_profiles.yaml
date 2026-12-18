@@ -1,0 +1,35 @@
+default_profile: "deepseek_api"
+
+profiles:
+  deepseek_api:
+    provider: "openai_compatible"
+    model_name: "deepseek-chat"
+    base_url: "https://api.deepseek.com/v1"
+    api_key_env: "DEEPSEEK_API_KEY"
+    uses_local_gpu: false
+    est_vram_gb: 0.0
+    timeout_seconds: 30
+
+  qwen25_7b_local:
+    provider: "ollama"
+    model_name: "qwen2.5:7b-instruct-q4_K_M"
+    base_url: "http://127.0.0.1:11434"
+    uses_local_gpu: true
+    est_vram_gb: 4.7
+    timeout_seconds: 60
+
+  llama31_8b_local:
+    provider: "ollama"
+    model_name: "llama3.1:8b-instruct-q4_K_M"
+    base_url: "http://127.0.0.1:11434"
+    uses_local_gpu: true
+    est_vram_gb: 4.9
+    timeout_seconds: 60
+
+  qwen25_3b_local:
+    provider: "ollama"
+    model_name: "qwen2.5:3b-instruct-q4_K_M"
+    base_url: "http://127.0.0.1:11434"
+    uses_local_gpu: true
+    est_vram_gb: 2.2
+    timeout_seconds: 45

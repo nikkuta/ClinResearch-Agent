@@ -1,0 +1,283 @@
+"""Full-pipeline audit manifest validation, zero-PII scan, and reproducible ZIP bundle exporter."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from src.core.cache_store import CacheStore
+from src.core.contracts import (
+    FORCED_OVERRIDE_TAG,
+    NON_DIAGNOSTIC_DISCLAIMER,
+    CohortStatus,
+    ErrorCode,
+    ToolResult,
+    UserRole,
+)
+
+_FORBIDDEN_PII_COLUMNS = {
+    "patientname",
+    "patientbirthdate",
+    "institutionname",
+    "raw_patient_id",
+    "patientid",
+    "patientaddress",
+    "patienttelephonenumbers",
+}
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _scan_csv_for_pii(csv_path: Path) -> list[str]:
+    if not csv_path.exists() or csv_path.stat().st_size == 0:
+        return []
+    try:
+        df = pd.read_csv(csv_path, nrows=1)
+    except pd.errors.EmptyDataError:
+        return []
+    bad = [c for c in df.columns if c.strip().lower() in _FORBIDDEN_PII_COLUMNS]
+    return bad
+
+
+def export_reproducible_bundle(
+    *,
+    store: CacheStore,
+    cohort_id: str,
+    output_dir: str | Path,
+    operator_role: UserRole | str = UserRole.PI,
+    llm_model_name: str | None = None,
+    prompt_version: str = "v1.0",
+) -> ToolResult:
+    """Validate audit completeness, scan for PII, and package reproducible research ZIP bundle."""
+    if UserRole(operator_role) != UserRole.PI:
+        store.record_event(
+            event_name="permission_denied",
+            operator_role=UserRole(operator_role).value,
+            cohort_id=cohort_id,
+            payload={"attempted_action": "export_reproducible_bundle", "required_role": UserRole.PI.value},
+        )
+        return ToolResult(
+            ok=False,
+            error_code=ErrorCode.ERR_PERMISSION_DENIED,
+            message="正式可复现科研工程包仅允许主研究者（PI）签发导出。",
+        )
+
+    cohort = store.get_cohort(cohort_id)
+    if not cohort:
+        return ToolResult(ok=False, error_code=ErrorCode.ERR_EMPTY_INPUT, message="研究队列不存在。")
+
+    if cohort.get("report_stale"):
+        return ToolResult(
+            ok=False,
+            error_code=ErrorCode.ERR_REPORT_STALE,
+            message="上游质控、ROI 或筛选条件已更新，当前统计报告已过期（STALE），禁止归档导出。请先在 M5 重算统计。",
+        )
+
+    latest_stats = store.get_latest_stats_run(cohort_id)
+    if not latest_stats or latest_stats.get("stale"):
+        return ToolResult(
+            ok=False,
+            error_code=ErrorCode.ERR_AUDIT_INCOMPLETE,
+            message="审计溯源清单不完整：缺少有效的最新统计运行记录，禁止标记为可复现已归档。",
+        )
+
+    imaging_lock = cohort.get("model_version_lock")
+    meta = cohort.get("metadata", {})
+    resolved_llm = llm_model_name or meta.get("llm_model_name")
+    missing_fields: list[str] = []
+    if not imaging_lock:
+        missing_fields.append("imaging_model_version")
+    if not resolved_llm:
+        missing_fields.append("llm_model_name")
+    if missing_fields:
+        return ToolResult(
+            ok=False,
+            error_code=ErrorCode.ERR_AUDIT_INCOMPLETE,
+            message=f"审计溯源清单不完整，缺少必填版本字段: {missing_fields}。",
+            data={"missing_fields": missing_fields},
+        )
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stage_dir = out_dir / f"{cohort_id}_bundle_stage"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Fixed Non-Diagnostic Disclaimer
+    disclaimer_path = stage_dir / "DISCLAIMER_NON_DIAGNOSTIC.txt"
+    disclaimer_path.write_text(
+        f"ClinResearch Agent 非诊断科研合规声明\n{'=' * 40}\n{NON_DIAGNOSTIC_DISCLAIMER}\n",
+        encoding="utf-8",
+    )
+
+    # 2. Desensitized included cases CSV (pseudo_id only, zero raw PII)
+    cases = store.list_cases(cohort_id, active_only=True)
+    cases_rows = [
+        {
+            "pseudo_id": c["pseudo_id"],
+            "batch_id": c["batch_id"],
+            "series_instance_uid": c["series_instance_uid"],
+            "manufacturer": c["manufacturer"],
+            "slice_thickness_mm": c["slice_thickness_mm"],
+            "convolution_kernel": c["convolution_kernel"],
+            "slice_count": c["slice_count"],
+            "clinical_group": c["clinical_group"],
+        }
+        for c in cases
+    ]
+    cases_csv = stage_dir / "cohort_desensitized_cases.csv"
+    pd.DataFrame(
+        cases_rows,
+        columns=[
+            "pseudo_id",
+            "batch_id",
+            "series_instance_uid",
+            "manufacturer",
+            "slice_thickness_mm",
+            "convolution_kernel",
+            "slice_count",
+            "clinical_group",
+        ],
+    ).to_csv(cases_csv, index=False, encoding="utf-8-sig")
+
+    # 3. Excluded cases CSV from all batches
+    excluded_rows: list[dict[str, Any]] = []
+    for b in store.list_batches(cohort_id):
+        qc_data = (b.get("qc_result") or {}).get("data", {})
+        for ex in qc_data.get("excluded_cases", []):
+            excluded_rows.append(
+                {
+                    "batch_id": b["batch_id"],
+                    "pseudo_id": ex.get("pseudo_id"),
+                    "reason_code": ex.get("reason_code"),
+                    "reason_detail": ex.get("reason_detail"),
+                }
+            )
+    excluded_csv = stage_dir / "qc_excluded_cases.csv"
+    pd.DataFrame(excluded_rows, columns=["batch_id", "pseudo_id", "reason_code", "reason_detail"]).to_csv(
+        excluded_csv, index=False, encoding="utf-8-sig"
+    )
+
+    # 4. Stats JSON, Table 1, and Figures
+    stats_res = latest_stats["result"]
+    table1_src = Path(stats_res.get("table1_path", ""))
+    stats_json_src = Path(stats_res.get("stats_json_path", ""))
+    figure_srcs = [Path(p) for p in stats_res.get("figure_paths", []) if Path(p).exists()]
+
+    bundle_files: dict[str, Path] = {
+        "DISCLAIMER_NON_DIAGNOSTIC.txt": disclaimer_path,
+        "cohort_desensitized_cases.csv": cases_csv,
+        "qc_excluded_cases.csv": excluded_csv,
+    }
+
+    if table1_src.exists():
+        pii_cols = _scan_csv_for_pii(table1_src)
+        if pii_cols:
+            return ToolResult(
+                ok=False,
+                error_code=ErrorCode.ERR_PII_LEAK_BLOCKED,
+                message=f"安全扫描在待导出 Table 1 中发现未脱敏列 {pii_cols}，已中止打包。",
+            )
+        bundle_files["table1_baseline.csv"] = table1_src
+
+    if stats_json_src.exists():
+        bundle_files["stats_results.json"] = stats_json_src
+    else:
+        fallback_stats = stage_dir / "stats_results.json"
+        fallback_stats.write_text(json.dumps(stats_res, ensure_ascii=False, indent=2), encoding="utf-8")
+        bundle_files["stats_results.json"] = fallback_stats
+
+    for fig_p in figure_srcs:
+        bundle_files[f"figures/{fig_p.name}"] = fig_p
+
+    # Zero-PII scan on generated CSVs
+    for rel, path in bundle_files.items():
+        if rel.endswith(".csv"):
+            bad_cols = _scan_csv_for_pii(path)
+            if bad_cols:
+                return ToolResult(
+                    ok=False,
+                    error_code=ErrorCode.ERR_PII_LEAK_BLOCKED,
+                    message=f"安全扫描在 `{rel}` 中发现潜在未脱敏 PII 列 {bad_cols}，已中止打包。",
+                )
+
+    file_checksums = {rel: _sha256_file(path) for rel, path in sorted(bundle_files.items())}
+
+    force_override = latest_stats.get("force_override") or {}
+    audit_tags = list(latest_stats.get("audit_tags") or [])
+    has_force_override = bool(force_override.get("enabled"))
+    if has_force_override and FORCED_OVERRIDE_TAG not in audit_tags:
+        audit_tags.append(FORCED_OVERRIDE_TAG)
+
+    manifest = {
+        "manifest_version": "1.0",
+        "cohort_id": cohort_id,
+        "cohort_name": cohort["name"],
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "exported_by_role": UserRole.PI.value,
+        "non_diagnostic_disclaimer": NON_DIAGNOSTIC_DISCLAIMER,
+        "llm_model_name": resolved_llm,
+        "prompt_version": prompt_version,
+        "imaging_model_version": imaging_lock,
+        "qc_summary": {
+            "clean_count": len(cases),
+            "excluded_count": len(excluded_rows),
+            "batch_effect_override_by_pi": bool(meta.get("batch_effect_override_by_pi", False)),
+            "batch_effect_override_reason": meta.get("batch_effect_override_reason", ""),
+        },
+        "stats_summary": {
+            "stats_run_id": latest_stats["run_id"],
+            "fdr_method": stats_res.get("fdr_method"),
+            "cv_strategy": stats_res.get("cv_strategy"),
+            "patient_cv_auc": stats_res.get("patient_cv_auc"),
+            "has_force_override": has_force_override,
+            "force_override": force_override,
+            "audit_tags": audit_tags,
+        },
+        "file_checksums": file_checksums,
+        "reproducible_archived": True,
+    }
+
+    manifest_path = stage_dir / "audit_manifest.json"
+    manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+    manifest_path.write_bytes(manifest_bytes)
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+
+    zip_path = out_dir / f"{cohort_id}_repro_bundle.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(manifest_path, arcname="audit_manifest.json")
+        for rel, src_path in sorted(bundle_files.items()):
+            zf.write(src_path, arcname=rel)
+
+    store.update_cohort(cohort_id, status=CohortStatus.AUDIT_EXPORT.value)
+    store.record_event(
+        event_name="audit_export_succeeded",
+        operator_role=UserRole.PI.value,
+        cohort_id=cohort_id,
+        payload={
+            "zip_size_bytes": zip_path.stat().st_size,
+            "has_force_override": has_force_override,
+            "manifest_sha256": manifest_sha256,
+        },
+    )
+
+    return ToolResult(
+        ok=True,
+        message=f"可复现科研工程包已签发导出：{zip_path.name}",
+        data={
+            "zip_path": str(zip_path),
+            "manifest": manifest,
+            "manifest_sha256": manifest_sha256,
+        },
+    )
