@@ -12,3 +12,5 @@ outputs/
 *.db
 *.sqlite
 *.parquet
+.local_secret
+.env
