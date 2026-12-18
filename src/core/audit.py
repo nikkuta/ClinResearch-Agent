@@ -201,6 +201,57 @@ def export_reproducible_bundle(
     for fig_p in figure_srcs:
         bundle_files[f"figures/{fig_p.name}"] = fig_p
 
+    # 5. v1.2 Deliverables: ICC, Research Modeling, Flowchart PNG & Deterministic Manuscript Skeleton
+    latest_icc = store.get_latest_icc_run(cohort_id)
+    icc_res = (latest_icc or {}).get("result", {})
+    if icc_res:
+        for key, arc in (
+            ("icc_report_path", "modeling/icc_report.json"),
+            ("icc_table_path", "modeling/icc_table.csv"),
+        ):
+            p = Path(icc_res.get(key, ""))
+            if p.exists():
+                bundle_files[arc] = p
+        icc_fig = Path(icc_res.get("icc_plot_path", ""))
+        if icc_fig.exists():
+            bundle_files[f"figures/{icc_fig.name}"] = icc_fig
+
+    latest_mod = store.get_latest_modeling_run(cohort_id)
+    mod_res = (latest_mod or {}).get("result", {})
+    if mod_res:
+        for key, arc in (
+            ("modeling_summary_path", "modeling/modeling_summary.json"),
+            ("lasso_json_path", "modeling/lasso_selected_features.json"),
+        ):
+            p = Path(mod_res.get(key, ""))
+            if p.exists():
+                bundle_files[arc] = p
+        surv_block = mod_res.get("survival") or {}
+        cox_csv = Path(surv_block.get("cox_csv_path", ""))
+        if cox_csv.exists():
+            bundle_files["modeling/cox_results.csv"] = cox_csv
+        for mfig in mod_res.get("figure_paths", []):
+            mp = Path(mfig)
+            if mp.exists():
+                bundle_files[f"figures/{mp.name}"] = mp
+
+    # Always deterministically generate fresh Flowchart PNG + Manuscript Skeleton for the ZIP bundle
+    from src.tools.manuscript_generator import generate_manuscript_and_flowchart
+
+    ms_res = generate_manuscript_and_flowchart(
+        store=store,
+        cohort_id=cohort_id,
+        output_dir=stage_dir / "manuscript_stage",
+        dpi=int(stats_res.get("dpi", 300)),
+    )
+    if ms_res.ok:
+        ms_md = Path(ms_res.data["manuscript_md_path"])
+        fc_png = Path(ms_res.data["flowchart_png_path"])
+        if ms_md.exists():
+            bundle_files["manuscript/manuscript_draft.md"] = ms_md
+        if fc_png.exists():
+            bundle_files[f"figures/{fc_png.name}"] = fc_png
+
     # Zero-PII scan on generated CSVs
     for rel, path in bundle_files.items():
         if rel.endswith(".csv"):
@@ -223,7 +274,7 @@ def export_reproducible_bundle(
     from src.core.security import get_privacy_mode
 
     manifest = {
-        "manifest_version": "1.1",
+        "manifest_version": "1.2",
         "cohort_id": cohort_id,
         "cohort_name": cohort["name"],
         "exported_at": datetime.now(timezone.utc).isoformat(),
@@ -249,6 +300,15 @@ def export_reproducible_bundle(
             "has_force_override": has_force_override,
             "force_override": force_override,
             "audit_tags": audit_tags,
+        },
+        "v12_research_delivery": {
+            "icc_run_id": latest_icc["run_id"] if latest_icc else None,
+            "icc_stable_features_count": icc_res.get("n_stable_features") if icc_res else None,
+            "modeling_run_id": latest_mod["run_id"] if latest_mod else None,
+            "has_external_validation": bool(mod_res.get("has_external_validation", False)) if mod_res else False,
+            "has_survival_analysis": bool(mod_res.get("survival")) if mod_res else False,
+            "manuscript_generated": bool(ms_res.ok),
+            "flowchart_generated": bool(ms_res.ok),
         },
         "file_checksums": file_checksums,
         "reproducible_archived": True,
