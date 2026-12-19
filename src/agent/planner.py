@@ -95,13 +95,21 @@ def generate_analysis_plan(
             },
             ensure_ascii=False,
         )
+        import inspect
+
+        chat_params = inspect.signature(client.chat).parameters
+        supports_ethink = "enable_thinking" in chat_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in chat_params.values()
+        )
         for attempt in range(2):
-            resp = client.chat(
-                system_prompt=_SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-                json_mode=True,
-                enable_thinking=False,
-            )
+            chat_kwargs: dict[str, Any] = {
+                "system_prompt": _SYSTEM_PROMPT,
+                "user_prompt": user_prompt,
+                "json_mode": True,
+            }
+            if supports_ethink:
+                chat_kwargs["enable_thinking"] = False
+            resp = client.chat(**chat_kwargs)
             if not resp["ok"]:
                 warnings.append(f"LLM 调用失败（{resp['error']}），已降级为标准肺结节科研流水线。")
                 break

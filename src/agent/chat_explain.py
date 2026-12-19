@@ -184,11 +184,13 @@ def answer_methodology_question(
     client = llm_client or LLMClient(offline_mode=True)
 
     if client.is_live_available():
-        resp = client.chat(
-            system_prompt=_SYSTEM_PROMPT,
-            user_prompt=json.dumps({"question": q, "deterministic_stats": safe_stats}, ensure_ascii=False),
-            enable_thinking=enable_thinking,
-        )
+        chat_kwargs: dict[str, Any] = {
+            "system_prompt": _SYSTEM_PROMPT,
+            "user_prompt": json.dumps({"question": q, "deterministic_stats": safe_stats}, ensure_ascii=False),
+        }
+        if enable_thinking is not None:
+            chat_kwargs["enable_thinking"] = enable_thinking
+        resp = client.chat(**chat_kwargs)
         if resp["ok"] and resp["content"].strip():
             cand = resp["content"].strip()
             sycophantic = any(p in cand for p in _SYCOPHANCY_PHRASES)
