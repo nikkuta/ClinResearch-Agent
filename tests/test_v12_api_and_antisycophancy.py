@@ -121,7 +121,9 @@ def test_v12_api_icc_modeling_manuscript_and_export_e2e(tmp_path: Path) -> None:
     exp = client.post(f"/api/cohorts/{cid}/export", headers={"X-User-Role": "PI"}).json()
     assert exp["ok"] is True, exp
     manifest = exp["data"]["manifest"]
-    assert manifest["manifest_version"] == "1.2"
+    from src.core.contracts import APP_VERSION
+
+    assert manifest["manifest_version"] == APP_VERSION
     assert manifest["v12_research_delivery"]["icc_run_id"] is not None
     assert manifest["v12_research_delivery"]["modeling_run_id"] is not None
     assert manifest["v12_research_delivery"]["manuscript_generated"] is True

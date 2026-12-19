@@ -161,6 +161,14 @@ class CacheStore:
                     operator_role TEXT NOT NULL,
                     payload_json TEXT DEFAULT '{}'
                 );
+
+                CREATE TABLE IF NOT EXISTS roi_snapshots (
+                    snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    roi_id TEXT NOT NULL,
+                    cohort_id TEXT NOT NULL,
+                    snapshot_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             # Safe additive migrations for pre-v1.2 SQLite databases
@@ -620,6 +628,51 @@ class CacheStore:
         d["bbox"] = json.loads(d.pop("bbox_json") or "[]")
         d["qa_flags"] = json.loads(d.pop("qa_flags_json") or "[]")
         return d
+
+    def push_roi_snapshot(self, roi_id: str, *, max_history: int = 10) -> bool:
+        """Persist current ROI state as an undo snapshot before overwriting."""
+        current = self.get_roi(roi_id)
+        if not current:
+            return False
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO roi_snapshots (roi_id, cohort_id, snapshot_json, created_at) VALUES (?, ?, ?, ?)",
+                (roi_id, current["cohort_id"], json.dumps(current, ensure_ascii=False), now),
+            )
+            # Prune older snapshots beyond max_history
+            conn.execute(
+                """
+                DELETE FROM roi_snapshots
+                WHERE roi_id = ? AND snapshot_id NOT IN (
+                    SELECT snapshot_id FROM roi_snapshots
+                    WHERE roi_id = ?
+                    ORDER BY snapshot_id DESC
+                    LIMIT ?
+                )
+                """,
+                (roi_id, roi_id, int(max_history)),
+            )
+        return True
+
+    def count_roi_snapshots(self, roi_id: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM roi_snapshots WHERE roi_id = ?", (roi_id,)).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def pop_roi_snapshot(self, roi_id: str) -> dict[str, Any] | None:
+        """Pop the most recent snapshot for roi_id and restore it into the rois table."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT snapshot_id, snapshot_json FROM roi_snapshots WHERE roi_id = ? ORDER BY snapshot_id DESC LIMIT 1",
+                (roi_id,),
+            ).fetchone()
+            if not row:
+                return None
+            snap_id = int(row["snapshot_id"])
+            snap = json.loads(row["snapshot_json"])
+            conn.execute("DELETE FROM roi_snapshots WHERE snapshot_id = ?", (snap_id,))
+        return snap
 
     # --- Stats Runs ---
     def save_stats_run(

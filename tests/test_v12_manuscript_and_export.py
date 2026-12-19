@@ -129,7 +129,9 @@ def test_manuscript_flowchart_and_zip_bundle_v12_integration(tmp_path: Path) -> 
         assert any("km_survival_curve_" in n for n in names)
 
         manifest = json.loads(zf.read("audit_manifest.json").decode("utf-8"))
-        assert manifest["manifest_version"] == "1.2"
+        from src.core.contracts import APP_VERSION
+
+        assert manifest["manifest_version"] == APP_VERSION
         assert manifest["v12_research_delivery"]["manuscript_generated"] is True
         assert manifest["v12_research_delivery"]["has_external_validation"] is True
         assert manifest["v12_research_delivery"]["has_survival_analysis"] is True

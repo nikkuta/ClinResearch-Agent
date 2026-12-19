@@ -79,6 +79,12 @@
     .hidden { display: none !important; }
     .modal-bg { position: fixed; inset: 0; background: rgba(2,6,23,.78); display: flex; align-items: center; justify-content: center; z-index: 99; }
     .modal { background: var(--panel); border: 1px solid var(--border); padding: 18px; border-radius: 10px; max-width: 480px; width: 92%; }
+    .stepper { display: flex; align-items: center; gap: 6px; padding: 6px 14px; background: #0f172a; border-bottom: 1px solid var(--border); font-size: 11px; flex-wrap: wrap; }
+    .step-pill { padding: 2px 9px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); background: #1e293b; }
+    .step-pill.done { border-color: #14b8a6; color: #5eead4; background: #042f2e; }
+    .step-pill.active { border-color: #38bdf8; color: #e0f2fe; background: #0c4a6e; font-weight: 600; }
+    .step-pill.stale { border-color: #f59e0b; color: #fde68a; background: #451a03; }
+    .step-arrow { color: #475569; font-size: 10px; }
   </style>
 </head>
 <body>
@@ -92,6 +98,15 @@
         <option value="ASSISTANT">科研助理 (ASSISTANT)</option>
       </select>
     </div>
+  </div>
+  <div id="workflowStepper" class="stepper" aria-label="研究流程进度">
+    <span class="step-pill active" data-step="M1">M1 队列</span><span class="step-arrow">→</span>
+    <span class="step-pill" data-step="M2">M2 质控</span><span class="step-arrow">→</span>
+    <span class="step-pill" data-step="M3">M3 调度推理</span><span class="step-arrow">→</span>
+    <span class="step-pill" data-step="M4">M4 ROI审核</span><span class="step-arrow">→</span>
+    <span class="step-pill" data-step="M5">M5 统计出图</span><span class="step-arrow">→</span>
+    <span class="step-pill" data-step="M6">M6 审计导出</span>
+    <span id="staleAlertChip" class="badge warn hidden" style="margin-left:auto">⚠ 上游已变更，报告待重算 (STALE)</span>
   </div>
 
   <div class="workspace">
@@ -211,12 +226,14 @@
             <label style="font-size:11px">种子: <input id="seedXYZ" value="12,16,5" style="width:82px" /></label>
             <label style="font-size:11px">HU: <input id="huMin" type="number" value="-350" style="width:62px" />~<input id="huMax" type="number" value="200" style="width:62px" /></label>
             <label style="font-size:11px">微调mm: <input id="morphDelta" type="number" step="0.5" value="0" style="width:52px" /></label>
+            <label style="font-size:11px" title="防止区域生长泄漏到胸膜或血管">半径mm: <input id="maxRadiusMm" type="number" step="1" min="0" placeholder="不限" style="width:54px" /></label>
             <select id="lobeOverride">
               <option value="">肺叶(自动)</option>
               <option value="RUL">RUL</option><option value="RML">RML</option><option value="RLL">RLL</option>
               <option value="LUL">LUL</option><option value="LLL">LLL</option>
             </select>
             <button class="sm" onclick="refineROI()">单点补漏 (&lt;1s)</button>
+            <button id="btnUndoROI" class="sm sec" onclick="undoActiveROI()">↩ 撤销</button>
           </div>
         </div>
 
@@ -301,6 +318,7 @@
           </div>
           <div class="row" style="margin-top:6px">
             <button class="sm" onclick="runStats()">运行确定性统计</button>
+            <button id="btnComBat" class="sm sec" onclick="runComBatHarmonize()">ComBat 谐和化</button>
             <button class="sm danger" onclick="openOverrideModal()">PI 强制覆盖</button>
           </div>
           <pre id="statsSummary" style="margin-top:6px">尚未运行统计</pre>
@@ -491,6 +509,7 @@
       const d = await api(`/api/cohorts/${cid}`);
       if (!d.ok || !d.cohort) return;
       document.getElementById('cohortStatusBadge').textContent = d.cohort.status + (d.cohort.report_stale ? ' · STALE' : '');
+      updateWorkflowStepper(d.cohort.status, Boolean(d.cohort.report_stale));
       currentBatchId = d.batches.length ? d.batches[d.batches.length - 1].batch_id : null;
       const csel = document.getElementById('caseSelect');
       csel.innerHTML = '<option value="">选择病例</option>' +
@@ -855,16 +874,52 @@
       const r = await api(`/api/jobs/${activeJobId}/cancel`, 'POST');
       addMsg('agent', r.message);
     }
+    function updateWorkflowStepper(status, reportStale) {
+      const rankMap = {
+        COHORT_INIT: 0, BATCH_INGEST: 0,
+        QC_AND_ALIGN: 1, QC_RECOVERY: 1,
+        PLAN_AND_MODEL_CONFIRM: 2, IMAGING_EXEC: 2,
+        ROI_REVIEW: 3, BATCH_CACHED: 3,
+        COHORT_MERGE_QC: 4, STAT_AND_PLOT: 4, REPORT_READY: 4,
+        AUDIT_EXPORT: 5,
+      };
+      const idx = Object.prototype.hasOwnProperty.call(rankMap, status) ? rankMap[status] : 0;
+      document.querySelectorAll('#workflowStepper .step-pill').forEach((el, i) => {
+        el.classList.remove('done', 'active', 'stale');
+        if (i < idx) el.classList.add('done');
+        else if (i === idx) el.classList.add(reportStale && i >= 4 ? 'stale' : 'active');
+      });
+      const chip = document.getElementById('staleAlertChip');
+      if (chip) chip.classList.toggle('hidden', !reportStale);
+    }
     async function refineROI() {
       const xyz = document.getElementById('seedXYZ').value.split(',').map(n => parseInt(n.trim(), 10));
+      const maxREl = document.getElementById('maxRadiusMm');
+      const maxR = maxREl && maxREl.value.trim() !== '' ? parseFloat(maxREl.value) : null;
       const res = await api(`/api/cohorts/${currentCohortId}/cases/${viewerState.pseudo_id}/roi-refine`, 'POST', {
         batch_id: currentBatchId, seed_xyz: xyz,
         hu_range: [parseFloat(document.getElementById('huMin').value), parseFloat(document.getElementById('huMax').value)],
         morph_delta_mm: parseFloat(document.getElementById('morphDelta').value),
-        lobe_override: document.getElementById('lobeOverride').value || null
+        max_radius_mm: (maxR !== null && Number.isFinite(maxR) && maxR > 0) ? maxR : null,
+        lobe_override: document.getElementById('lobeOverride').value || null,
+        roi_id: viewerState.roi_id || null
       });
       addMsg('agent', res.message);
       if (res.ok) { viewerState.roi_id = res.data.updated_roi_id; await selectCohort(currentCohortId); await loadSlice(); }
+    }
+    async function undoActiveROI() {
+      if (!currentCohortId || !viewerState.roi_id) { addMsg('agent', '请先选择一条可撤销的 ROI。'); return; }
+      const res = await api(`/api/cohorts/${currentCohortId}/rois/${viewerState.roi_id}/undo`, 'POST');
+      addMsg('agent', res.message || JSON.stringify(res));
+      if (res.ok) { await selectCohort(currentCohortId); await loadSlice(); }
+    }
+    async function runComBatHarmonize() {
+      if (!currentCohortId) return;
+      const res = await api(`/api/cohorts/${currentCohortId}/harmonize`, 'POST', { batch_col: 'manufacturer', dpi: 300 });
+      addStep((res.ok ? '✓ ' : '⚠ ') + (res.message || JSON.stringify(res)));
+      document.getElementById('statsSummary').textContent = res.ok
+        ? JSON.stringify({ message: res.message, batch_col: res.data.batch_col, significant_before: res.data.significant_before, significant_after: res.data.significant_after, pca_plot_path: res.data.pca_plot_path }, null, 2)
+        : JSON.stringify(res, null, 2);
     }
     async function reviewROI(rid, action) {
       await api(`/api/cohorts/${currentCohortId}/rois/${rid}/review`, 'POST', { action });

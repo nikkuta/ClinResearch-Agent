@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from src.agent.chat_explain import answer_methodology_question
@@ -149,9 +149,15 @@ class ROIRefineReq(BaseModel):
     seed_xyz: tuple[int, int, int]
     hu_range: tuple[float, float] = (-750.0, 250.0)
     morph_delta_mm: float = 0.0
+    max_radius_mm: float | None = None
     lobe_override: str | None = None
     roi_id: str | None = None
     observer_id: str = "primary"
+
+
+class HarmonizeReq(BaseModel):
+    batch_col: str = "manufacturer"
+    dpi: int = 300
 
 
 class StatsReq(BaseModel):
@@ -988,11 +994,14 @@ def create_app(
             seed_xyz=req.seed_xyz,
             hu_range=req.hu_range,
             morph_delta_mm=req.morph_delta_mm,
+            max_radius_mm=req.max_radius_mm,
             lobe_override=req.lobe_override,
             roi_id=req.roi_id,
         )
         if res.ok:
             d = res.data
+            # Snapshot existing ROI before overwrite to enable one-click Undo
+            store.push_roi_snapshot(d["updated_roi_id"])
             status = ROIStatus.APPROVED.value if role == UserRole.PI else ROIStatus.DRAFT_REVIEWED.value
             saved = store.upsert_roi(
                 roi_id=d["updated_roi_id"],
@@ -1021,9 +1030,101 @@ def create_app(
                 operator_role=role.value,
                 cohort_id=cohort_id,
                 batch_id=req.batch_id,
-                payload={"action": "refine_seed", "refine_latency_ms": d["refine_latency_ms"]},
+                payload={
+                    "action": "refine_seed",
+                    "refine_latency_ms": d["refine_latency_ms"],
+                    "max_radius_mm": d.get("max_radius_mm"),
+                    "radius_clamped": d.get("radius_clamped"),
+                },
             )
             res.data["roi"] = saved
+            res.data["undo_depth"] = store.count_roi_snapshots(d["updated_roi_id"])
+        return res.model_dump()
+
+    @app.post("/api/cohorts/{cohort_id}/rois/{roi_id}/undo")
+    def undo_roi(
+        cohort_id: str, roi_id: str, x_user_role: str | None = Header(default="PI")
+    ) -> dict[str, Any]:
+        role = _parse_role(x_user_role)
+        current = store.get_roi(roi_id)
+        if not current or current.get("cohort_id") != cohort_id:
+            raise HTTPException(status_code=404, detail="ROI not found in cohort")
+        snap = store.pop_roi_snapshot(roi_id)
+        if not snap:
+            return JSONResponse(
+                status_code=400,
+                content=ToolResult(
+                    ok=False,
+                    error_code=ErrorCode.ERR_EMPTY_INPUT,
+                    message=f"ROI {roi_id} 无可撤销的历史快照。",
+                ).model_dump(),
+            )
+        restored_status = snap.get("status", ROIStatus.PENDING.value)
+        if role != UserRole.PI and restored_status == ROIStatus.APPROVED.value:
+            restored_status = ROIStatus.DRAFT_REVIEWED.value
+        restored = store.upsert_roi(
+            roi_id=snap["roi_id"],
+            cohort_id=snap["cohort_id"],
+            batch_id=snap["batch_id"],
+            pseudo_id=snap["pseudo_id"],
+            status=restored_status,
+            source=snap["source"],
+            mask_path=snap["mask_path"],
+            roi_mask_hash=snap["roi_mask_hash"],
+            bbox=snap.get("bbox", []),
+            volume_mm3=float(snap["volume_mm3"]),
+            max_diameter_mm=float(snap["max_diameter_mm"]),
+            mean_hu=float(snap["mean_hu"]),
+            lobe_label=snap["lobe_label"],
+            lobe_override=bool(snap.get("lobe_override", False)),
+            is_target_nodule=bool(snap.get("is_target_nodule", False)),
+            observer_id=snap.get("observer_id", "primary"),
+            qa_flags=snap.get("qa_flags", []),
+            preview_png=snap.get("preview_png"),
+            reviewed_by_role=role.value,
+        )
+        store.update_cohort(cohort_id, report_stale=True)
+        store.record_event(
+            event_name="roi_reviewed",
+            operator_role=role.value,
+            cohort_id=cohort_id,
+            batch_id=snap["batch_id"],
+            payload={"action": "undo_roi", "roi_id": roi_id},
+        )
+        return ToolResult(
+            ok=True,
+            message=f"ROI {roi_id} 已撤销回退至上一版本快照，报告已标记为 STALE。",
+            data={"roi": restored, "undo_depth": store.count_roi_snapshots(roi_id)},
+        ).model_dump()
+
+    @app.post("/api/cohorts/{cohort_id}/harmonize")
+    def harmonize_cohort(
+        cohort_id: str, req: HarmonizeReq, x_user_role: str | None = Header(default="PI")
+    ) -> dict[str, Any]:
+        role = _parse_role(x_user_role)
+        if not store.get_cohort(cohort_id):
+            raise HTTPException(status_code=404, detail="Cohort not found")
+        from src.tools.combat_harmonizer import run_combat_harmonization
+
+        out_dir = base_work / "harmonization" / cohort_id
+        res = run_combat_harmonization(
+            store=store,
+            cohort_id=cohort_id,
+            output_dir=out_dir,
+            batch_col=req.batch_col,
+            dpi=req.dpi,
+        )
+        if res.ok:
+            store.record_event(
+                event_name="combat_harmonized",
+                operator_role=role.value,
+                cohort_id=cohort_id,
+                payload={
+                    "batch_col": req.batch_col,
+                    "significant_before": res.data.get("significant_before"),
+                    "significant_after": res.data.get("significant_after"),
+                },
+            )
         return res.model_dump()
 
     @app.post("/api/cohorts/{cohort_id}/batches/{batch_id}/approve-and-extract")

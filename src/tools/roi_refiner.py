@@ -29,6 +29,7 @@ def refine_roi_from_seed(
     roi_id: str | None = None,
     max_volume_ratio: float = 0.15,
     max_voxels_hard_cap: int = 80000,
+    max_radius_mm: float | None = None,
 ) -> ToolResult:
     """CPU <1s 3D region growing from a 2D-clicked seed coordinate with boundary & explosion guards."""
     t0 = time.perf_counter()
@@ -53,7 +54,7 @@ def refine_roi_from_seed(
             message=f"HU 阈值区间无效: [{hu_min}, {hu_max}]。",
         )
 
-    # 6-connected BFS region growing strictly bounded by max_voxels to prevent explosion
+    # 6-connected BFS region growing strictly bounded by max_voxels and optional max_radius_mm to prevent leakage
     in_range = (vol >= hu_min) & (vol <= hu_max)
     if not in_range[sx, sy, sz]:
         return ToolResult(
@@ -62,11 +63,18 @@ def refine_roi_from_seed(
             message=f"种子点 ({sx}, {sy}, {sz}) 的 HU 值 ({vol[sx, sy, sz]:.1f}) 不在阈值区间 [{hu_min}, {hu_max}] 内。",
         )
 
+    radius_limit_sq: float | None = None
+    if max_radius_mm is not None and float(max_radius_mm) > 0:
+        r_val = float(max_radius_mm)
+        radius_limit_sq = r_val * r_val
+    radius_clamped = False
+
     max_allowed = min(max_voxels_hard_cap, max(64, int(vol.size * max_volume_ratio)))
     mask = np.zeros(vol.shape, dtype=bool)
     queue: deque[tuple[int, int, int]] = deque([(sx, sy, sz)])
     mask[sx, sy, sz] = True
     count = 1
+    sp_x, sp_y, sp_z = spacing[0], spacing[1], spacing[2]
 
     while queue:
         x, y, z = queue.popleft()
@@ -74,13 +82,22 @@ def refine_roi_from_seed(
             nx_, ny_, nz_ = x + dx, y + dy, z + dz
             if 0 <= nx_ < nx and 0 <= ny_ < ny and 0 <= nz_ < nz:
                 if not mask[nx_, ny_, nz_] and in_range[nx_, ny_, nz_]:
+                    if radius_limit_sq is not None:
+                        d_sq = (
+                            ((nx_ - sx) * sp_x) ** 2
+                            + ((ny_ - sy) * sp_y) ** 2
+                            + ((nz_ - sz) * sp_z) ** 2
+                        )
+                        if d_sq > radius_limit_sq + 1e-6:
+                            radius_clamped = True
+                            continue
                     mask[nx_, ny_, nz_] = True
                     count += 1
                     if count > max_allowed:
                         return ToolResult(
                             ok=False,
                             error_code=ErrorCode.ERR_REGION_GROW_EXPLODED,
-                            message="区域生长扩散超出安全体积上限（可能泄漏至周围正常组织），请收窄 HU 阈值范围。",
+                            message="区域生长扩散超出安全体积上限（可能泄漏至周围正常组织），请收窄 HU 阈值范围或减小最大生长半径。",
                         )
                     queue.append((nx_, ny_, nz_))
 
@@ -145,5 +162,7 @@ def refine_roi_from_seed(
             "lobe_override": lobe_override is not None and lobe_override in VALID_LOBES,
             "preview_png": str(preview_path),
             "refine_latency_ms": latency_ms,
+            "max_radius_mm": float(max_radius_mm) if (max_radius_mm is not None and float(max_radius_mm) > 0) else None,
+            "radius_clamped": radius_clamped,
         },
     )

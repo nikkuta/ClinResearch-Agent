@@ -50,6 +50,38 @@ def strip_think_tags(text: str) -> tuple[str, bool, int]:
     return cleaned.strip(), stripped, thinking_chars
 
 
+def unload_ollama_if_running(
+    base_url: str = "http://127.0.0.1:11434",
+    model_name: str | None = None,
+    *,
+    timeout_seconds: float = 5.0,
+) -> dict[str, Any]:
+    """Explicitly release Ollama GPU VRAM by sending keep_alive=0 (safe no-op if Ollama is unreachable)."""
+    if not is_local_url(base_url):
+        return {"ok": True, "skipped": True, "reason": "non_local_url"}
+    target_models: list[str] = [model_name] if model_name else []
+    try:
+        with httpx.Client(timeout=timeout_seconds) as client:
+            if not target_models:
+                ps_resp = client.get(f"{base_url.rstrip('/')}/api/ps")
+                if ps_resp.status_code == 200:
+                    for item in ps_resp.json().get("models", []) or []:
+                        name = str(item.get("name") or item.get("model") or "").strip()
+                        if name:
+                            target_models.append(name)
+            unloaded: list[str] = []
+            for m_name in target_models:
+                resp = client.post(
+                    f"{base_url.rstrip('/')}/api/generate",
+                    json={"model": m_name, "keep_alive": 0},
+                )
+                if resp.status_code < 400:
+                    unloaded.append(m_name)
+            return {"ok": True, "skipped": False, "unloaded_models": unloaded}
+    except Exception as exc:
+        return {"ok": False, "skipped": True, "reason": str(exc), "unloaded_models": []}
+
+
 class LLMClient:
     """Routes LLM calls to OpenAI-compatible APIs (HYBRID_DEV only) or local Ollama (serialized under gpu_mutex)."""
 
@@ -61,6 +93,7 @@ class LLMClient:
         gpu_mutex: GPUMutex | None = None,
         offline_mode: bool = False,
         privacy_mode: PrivacyMode | str | None = None,
+        keep_alive: str | int | None = None,
     ) -> None:
         cfg = yaml.safe_load(Path(profiles_path).read_text(encoding="utf-8")) or {}
         self.profile_name = profile_name or cfg.get("default_profile", "deepseek_api")
@@ -71,6 +104,7 @@ class LLMClient:
         self.uses_local_gpu: bool = bool(self.profile.get("uses_local_gpu", False))
         raw_num_ctx = self.profile.get("num_ctx")
         self.num_ctx: int | None = int(raw_num_ctx) if raw_num_ctx is not None else None
+        self.keep_alive: str | int | None = keep_alive if keep_alive is not None else self.profile.get("keep_alive")
         self.supports_thinking: bool = bool(self.profile.get("supports_thinking", False))
         self.default_thinking: bool = bool(self.profile.get("default_thinking", False))
         self.timeout_seconds: float = float(self.profile.get("timeout_seconds", 30.0))
@@ -90,6 +124,16 @@ class LLMClient:
         if self.provider == "ollama":
             return bool(self.base_url)
         return False
+
+    def unload_model(self, timeout_seconds: float = 5.0) -> dict[str, Any]:
+        """Explicitly release Ollama VRAM (keep_alive=0). Safe no-op for API or offline modes."""
+        if self.offline_mode or self.provider != "ollama" or not self.base_url:
+            return {"ok": True, "skipped": True, "reason": "not_ollama_or_offline"}
+        return unload_ollama_if_running(
+            base_url=self.base_url,
+            model_name=self.model_name,
+            timeout_seconds=timeout_seconds,
+        )
 
     def chat(
         self,
@@ -194,6 +238,8 @@ class LLMClient:
                 }
                 if json_mode:
                     payload["format"] = "json"
+                if self.keep_alive is not None:
+                    payload["keep_alive"] = self.keep_alive
                 if self.supports_thinking:
                     ollama_think = self.default_thinking if enable_thinking is None else bool(enable_thinking)
                     payload["think"] = ollama_think

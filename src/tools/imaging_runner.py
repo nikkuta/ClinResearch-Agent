@@ -251,6 +251,20 @@ def run_imaging_pipeline_for_case(
     lung_mask_path: Path | None = None
     warnings: list[str] = []
 
+    import os as _os
+
+    if (
+        ("totalsegmentator_lung" in model_ids or "monai_lung_nodule" in model_ids)
+        and _os.environ.get("CLINRESEARCH_AUTO_UNLOAD_OLLAMA", "0").strip() == "1"
+        and not simulate_oom
+    ):
+        from src.agent.llm_client import unload_ollama_if_running
+
+        unload_ollama_if_running(
+            base_url=_os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+            timeout_seconds=3.0,
+        )
+
     # Step 1: Lung/lobe anatomy segmentation (optional)
     if "totalsegmentator_lung" in model_ids:
         entry = registry["totalsegmentator_lung"]
