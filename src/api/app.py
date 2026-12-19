@@ -13,8 +13,10 @@ from pydantic import BaseModel, Field
 from src.agent.chat_explain import answer_methodology_question
 from src.agent.guardrails import build_safe_stats_summary, check_non_diagnostic_compliance, verify_numeric_consistency
 from src.agent.llm_client import LLMClient
+from src.agent.manuscript_polish import polish_manuscript_draft
 from src.agent.planner import generate_analysis_plan, parse_incremental_recompute_query
 from src.agent.qc_explainer import explain_qc_result
+from src.agent.seg_qc_advisor import advise_seg_qc
 from src.core.audit import export_reproducible_bundle
 from src.core.cache_store import CacheStore
 from src.core.contracts import (
@@ -32,7 +34,10 @@ from src.core.contracts import (
 from src.core.gpu_mutex import GPUMutex
 from src.core.job_manager import JobManager
 from src.core.security import PrivacyMode, get_privacy_mode
+from src.core.skill_registry import SkillRegistry
 from src.core.state_machine import CohortStateMachine
+from src.skills.ppt_export import export_research_ppt
+from src.skills.translation import translate_with_numeric_guard
 from src.tools.imaging_runner import (
     assess_image_quality,
     dicom_series_to_nifti,
@@ -59,6 +64,37 @@ WEB_DIR = REPO_ROOT / "src" / "web"
 class CreateCohortReq(BaseModel):
     name: str
     description: str = ""
+
+
+class SkillToggleReq(BaseModel):
+    enabled: bool
+
+
+class ManuscriptPolishReq(BaseModel):
+    original_markdown: str
+    deterministic_facts: dict[str, Any] = Field(default_factory=dict)
+    style: str = "zh_academic"
+    enable_thinking: bool | None = False
+
+
+class SegQCAdvisorReq(BaseModel):
+    seg_qc: dict[str, Any]
+    question: str = "请结合本例分割质控结果说明哪些特征可保留、哪些需慎用及处置建议。"
+    enable_thinking: bool | None = False
+
+
+class TranslateReq(BaseModel):
+    text: str
+    direction: str = "zh_to_en"
+
+
+class PPTExportReq(BaseModel):
+    cohort_id: str = "COH_DEMO"
+    title: str = "肺结节影像组学定量科研汇报"
+    cohort_summary: dict[str, Any] = Field(default_factory=dict)
+    stats_result: dict[str, Any] = Field(default_factory=dict)
+    figure_paths: list[str] = Field(default_factory=list)
+    seg_qc_summary: dict[str, Any] = Field(default_factory=dict)
 
 
 class CohortCSVReq(BaseModel):
@@ -196,6 +232,7 @@ def create_app(
     eff_privacy = get_privacy_mode(privacy_mode)
     use_offline = offline_llm if offline_llm is not None else (os.environ.get("CLINRESEARCH_OFFLINE_LLM", "0") == "1")
     llm_client = LLMClient(gpu_mutex=gpu_mutex, offline_mode=use_offline, privacy_mode=eff_privacy)
+    skill_registry = SkillRegistry(privacy_mode=eff_privacy)
 
     app = FastAPI(title="ClinResearch Agent", version="1.3.0")
     static_dir = WEB_DIR / "static"
@@ -1282,6 +1319,62 @@ def create_app(
     @app.get("/api/cohorts/{cohort_id}/telemetry")
     def get_telemetry(cohort_id: str) -> dict[str, Any]:
         return {"ok": True, "events": store.list_events(cohort_id)}
+
+    # --- v1.5: Pluggable Skill Registry & Extensions ---
+    @app.get("/api/skills")
+    def list_skills(category: str | None = None) -> dict[str, Any]:
+        skills = skill_registry.list_skills(category=category)
+        return ToolResult(ok=True, message="已加载插件化科研技能注册表。", data={"skills": skills, "privacy_mode": eff_privacy.value}).model_dump()
+
+    @app.patch("/api/skills/{skill_id}")
+    def toggle_skill(skill_id: str, req: SkillToggleReq) -> dict[str, Any]:
+        res = skill_registry.set_enabled(skill_id, req.enabled)
+        return res.model_dump()
+
+    @app.post("/api/skills/manuscript-polish")
+    def run_manuscript_polish(req: ManuscriptPolishReq) -> dict[str, Any]:
+        res = polish_manuscript_draft(
+            original_markdown=req.original_markdown,
+            deterministic_facts=req.deterministic_facts,
+            style=req.style,
+            llm_client=llm_client,
+            enable_thinking=req.enable_thinking,
+        )
+        return res.model_dump()
+
+    @app.post("/api/skills/seg-qc-advisor")
+    def run_seg_qc_advisor(req: SegQCAdvisorReq) -> dict[str, Any]:
+        res = advise_seg_qc(
+            seg_qc=req.seg_qc,
+            question=req.question,
+            llm_client=llm_client,
+            enable_thinking=req.enable_thinking,
+        )
+        return res.model_dump()
+
+    @app.post("/api/skills/translate")
+    def run_safe_translate(req: TranslateReq) -> dict[str, Any]:
+        res = translate_with_numeric_guard(
+            text=req.text,
+            direction=req.direction,
+            llm_client=llm_client,
+            enable_thinking=False,
+        )
+        return res.model_dump()
+
+    @app.post("/api/skills/ppt-export")
+    def run_ppt_export(req: PPTExportReq) -> dict[str, Any]:
+        out_path = base_work / "exports" / f"{Path(req.cohort_id).name}_research_report.pptx"
+        cohort_sum = {**req.cohort_summary, "cohort_id": req.cohort_id}
+        res = export_research_ppt(
+            output_path=out_path,
+            title=req.title,
+            cohort_summary=cohort_sum,
+            stats_result=req.stats_result,
+            figure_paths=req.figure_paths,
+            seg_qc_summary=req.seg_qc_summary,
+        )
+        return res.model_dump()
 
     return app
 

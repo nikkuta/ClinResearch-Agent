@@ -85,6 +85,7 @@
   <div class="topbar">
     <div><strong>非诊断科研声明：</strong>本工具仅用于医学影像科研定量分析与统计学辅助，不提供临床诊断、良恶性定性或治疗建议；学术结论由研究者自负。</div>
     <div class="row">
+      <button type="button" onclick="openSkillsModal()" style="padding:4px 10px;font-size:12px;border-radius:99px;border:1px solid var(--border);background:#1e293b;color:#e2e8f0;cursor:pointer">🧩 科研技能</button>
       <span id="privacyBadge" class="badge local">🔒 纯本地离线模式 (LOCAL_ONLY)</span>
       <select id="roleSelect">
         <option value="PI">主研究者 (PI)</option>
@@ -941,6 +942,80 @@
       }
     }
     loadHealth(); refreshAll();
+  </script>
+
+  <!-- v1.5 Pluggable Research Skills Drawer Modal -->
+  <div id="skillsModal" class="modal-bg hidden" onclick="if(event.target===this) closeSkillsModal()">
+    <div class="modal" style="max-width:720px;max-height:85vh;overflow:auto">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <strong style="font-size:15px">🧩 科研技能中心（Skill Registry · 插件化开关）</strong>
+        <button type="button" onclick="closeSkillsModal()" style="background:#334155;color:#e2e8f0;border:none;border-radius:6px;padding:4px 10px;cursor:pointer">关闭</button>
+      </div>
+      <div style="font-size:12px;color:#94a3b8;margin-bottom:10px">
+        所有技能出口强制过确定性非诊断护栏与数字校验；LOCAL_ONLY 模式下依赖公网的技能自动锁死不可启用。
+      </div>
+      <div id="skillsListBox" style="display:grid;gap:8px;margin-bottom:14px"></div>
+      <div style="border-top:1px solid var(--border);padding-top:10px">
+        <div style="font-size:12px;font-weight:600;margin-bottom:6px">快速试用：科研中英安全互译（数字多重集门禁）</div>
+        <textarea id="skillTranslateInput" rows="2" style="width:100%;background:#0f172a;color:#e2e8f0;border:1px solid var(--border);border-radius:6px;padding:6px" placeholder="例如：本研究共纳入 20 例脱敏患者，患者级 AUC 为 0.7850，p_fdr=0.0410。"></textarea>
+        <div class="row" style="margin-top:6px">
+          <button type="button" onclick="runQuickTranslate()" style="padding:5px 12px;border-radius:6px;border:none;background:#2563eb;color:#fff;cursor:pointer">安全翻译 (ZH→EN)</button>
+          <span id="skillTranslateStatus" style="font-size:12px;color:#94a3b8"></span>
+        </div>
+        <pre id="skillTranslateOut" style="margin-top:6px;white-space:pre-wrap;font-size:12px;background:#0f172a;padding:8px;border-radius:6px;border:1px solid var(--border)"></pre>
+      </div>
+    </div>
+  </div>
+  <script>
+    function openSkillsModal() {
+      document.getElementById('skillsModal').classList.remove('hidden');
+      loadSkills();
+    }
+    function closeSkillsModal() {
+      document.getElementById('skillsModal').classList.add('hidden');
+    }
+    async function loadSkills() {
+      const res = await api('/api/skills');
+      const box = document.getElementById('skillsListBox');
+      if (!res.ok) { box.textContent = JSON.stringify(res); return; }
+      box.innerHTML = (res.data.skills || []).map(s => {
+        const lockTag = s.blocked_by_privacy ? '<span class="badge warn">🔒 LOCAL_ONLY 已锁定</span>' :
+                        (s.requires_internet ? '<span class="badge hybrid">联网</span>' : '<span class="badge local">离线可用</span>');
+        const guards = (s.guardrails || []).map(g => `<span class="badge">${g}</span>`).join(' ');
+        const disabledAttr = (!s.available) ? 'disabled' : '';
+        const checkedAttr = s.enabled ? 'checked' : '';
+        return `<div style="border:1px solid var(--border);border-radius:8px;padding:10px;background:#0f172a;display:flex;justify-content:space-between;gap:10px;align-items:flex-start">
+          <div>
+            <div style="font-weight:600;font-size:13px">${s.name} <span class="badge">${s.category}</span> ${lockTag}</div>
+            <div style="font-size:12px;color:#94a3b8;margin:4px 0">${s.description}</div>
+            <div class="row" style="gap:4px;flex-wrap:wrap">${guards}</div>
+          </div>
+          <label style="white-space:nowrap;font-size:12px;cursor:pointer">
+            <input type="checkbox" ${checkedAttr} ${disabledAttr} onchange="toggleSkill('${s.skill_id}', this.checked)" />
+            ${s.enabled ? '已启用' : '已停用'}
+          </label>
+        </div>`;
+      }).join('');
+    }
+    async function toggleSkill(skillId, enabled) {
+      await api(`/api/skills/${skillId}`, 'PATCH', { enabled });
+      loadSkills();
+    }
+    async function runQuickTranslate() {
+      const text = document.getElementById('skillTranslateInput').value.trim();
+      const status = document.getElementById('skillTranslateStatus');
+      const out = document.getElementById('skillTranslateOut');
+      if (!text) return;
+      status.textContent = '执行校验与翻译中...';
+      const res = await api('/api/skills/translate', 'POST', { text, direction: 'zh_to_en' });
+      if (res.ok) {
+        status.textContent = res.data.translation_applied ? '✅ 已通过数字多重集双校验' : `↩ 无感回退原文 (${res.data.fallback_reason})`;
+        out.textContent = res.data.translated_text;
+      } else {
+        status.textContent = '❌ 失败';
+        out.textContent = JSON.stringify(res, null, 2);
+      }
+    }
   </script>
 </body>
 </html>
