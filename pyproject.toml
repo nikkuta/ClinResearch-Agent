@@ -21,6 +21,7 @@ dependencies = [
     "pyyaml>=6.0.1",
     "lifelines>=0.29.0",
     "scikit-image>=0.24.0",
+    "python-pptx>=1.0.2",
 ]
 
 [project.optional-dependencies]

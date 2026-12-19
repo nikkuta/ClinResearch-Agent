@@ -1,0 +1,68 @@
+version: "1.5"
+description: "ClinResearch Agent pluggable non-diagnostic research Skill Registry"
+
+skills:
+  manuscript_polish:
+    name: "论文学术润色"
+    category: "科研全流程"
+    description: "对确定性论文骨架进行学术表达润色，强制过非诊断合规与原稿数字多重集完全一致双校验。"
+    enabled: true
+    requires_internet: false
+    uses_local_gpu: false
+    preferred_thinking: false
+    guardrails:
+      - "non_diagnostic"
+      - "numeric_multiset"
+      - "numeric_consistency"
+    runner: "src.agent.manuscript_polish:polish_manuscript_draft"
+
+  seg_qc_advisor:
+    name: "分割质控处置建议"
+    category: "质控与方法学"
+    description: "基于真实 seg_qc.json（6/26 连通分量、6 向截断体素）说明可保留/需慎用特征族及处置建议。"
+    enabled: true
+    requires_internet: false
+    uses_local_gpu: false
+    preferred_thinking: false
+    guardrails:
+      - "non_diagnostic"
+      - "numeric_consistency"
+      - "anti_sycophancy"
+    runner: "src.agent.seg_qc_advisor:advise_seg_qc"
+
+  medical_translation_safe:
+    name: "科研中英安全互译"
+    category: "科研全流程"
+    description: "面向论文段落与摘要的中英互译，强制过数字多重集校验，绝不翻错/漏删任何 p 值、AUC、HR、CI。"
+    enabled: true
+    requires_internet: false
+    uses_local_gpu: false
+    preferred_thinking: false
+    guardrails:
+      - "non_diagnostic"
+      - "numeric_multiset"
+    runner: "src.skills.translation:translate_with_numeric_guard"
+
+  research_ppt_export:
+    name: "组会汇报 PPT 导出"
+    category: "汇报交付"
+    description: "纯 CPU 确定性拼装可编辑 .pptx（队列概览、Table 1、统计结果、高清图表、分割质控与免责声明）。"
+    enabled: true
+    requires_internet: false
+    uses_local_gpu: false
+    preferred_thinking: false
+    guardrails:
+      - "non_diagnostic"
+    runner: "src.skills.ppt_export:export_research_ppt"
+
+  pubmed_review_beta:
+    name: "PubMed 文献综述检索（预留）"
+    category: "科研全流程"
+    description: "需联网检索 PubMed/Europe PMC 的扩展技能占位；医院 LOCAL_ONLY 纯离线模式下自动锁死不可启用。"
+    enabled: false
+    requires_internet: true
+    uses_local_gpu: false
+    preferred_thinking: false
+    guardrails:
+      - "non_diagnostic"
+    runner: ""
