@@ -196,7 +196,7 @@ def export_research_ppt(
         data={
             "pptx_path": str(out),
             "slide_count": len(prs.slides),
-            "embedded_figures": len(figs),
+            "embedded_figures": min(len(figs), 8),
             "size_bytes": out.stat().st_size,
             "non_diagnostic_verified": True,
         },

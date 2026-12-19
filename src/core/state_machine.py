@@ -251,18 +251,61 @@ class CohortStateMachine:
                 )
             rules.allow_batch_effect_override = True
 
-        existing_hashes = self.store.get_existing_patient_hashes(cohort_id, exclude_batch_id=batch_id)
+        cohort = self.store.get_cohort(cohort_id) or {}
+        meta = cohort.get("metadata", {})
+        b_role = str(batch.get("batch_role") or BatchRole.INTERNAL_TRAIN.value)
+        eff_pid_col = meta.get("cohort_patient_id_col") or "PatientID"
+
+        role_map = self.store.get_batch_role_map(cohort_id)
+        opposite_role_hashes: set[str] = set()
+        same_role_hashes: set[str] = set()
+        for c in self.store.list_cases(cohort_id, active_only=True):
+            if c["batch_id"] == batch_id:
+                continue
+            r = role_map.get(c["batch_id"], BatchRole.INTERNAL_TRAIN.value)
+            if r != b_role:
+                opposite_role_hashes.add(str(c["patient_hash"]))
+            else:
+                same_role_hashes.add(str(c["patient_hash"]))
+
         out_dir = Path(output_base_dir) / cohort_id / batch_id / "desensitized"
         qc_res = run_dicom_qc(
             batch_dir=batch["batch_dir"],
             output_dir=out_dir,
             csv_path=batch["csv_path"],
+            patient_id_col=eff_pid_col,
             group_col=batch["group_col"],
-            existing_patient_hashes=existing_hashes,
+            existing_patient_hashes=same_role_hashes,
             qc_rules=rules,
         )
 
-        # If action_type is exclude_duplicates and clean_cases exist, allow proceeding after duplicates were isolated
+        # Strict v1.2 anti-leakage check cannot be bypassed by confirm_qc_recovery
+        leaked_cases = [
+            c for c in qc_res.data.get("clean_cases", []) if str(c["patient_hash"]) in opposite_role_hashes
+        ]
+        if leaked_cases:
+            leaked_ids = [c["pseudo_id"] for c in leaked_cases]
+            self.store.update_batch(
+                batch_id,
+                status=BatchStatus.QC_BLOCKED.value,
+                qc_result={
+                    "ok": False,
+                    "error_code": ErrorCode.ERR_PATIENT_LEAKAGE_DETECTED.value,
+                    "leaked_pseudo_ids": leaked_ids,
+                },
+            )
+            self.store.update_cohort(cohort_id, status=CohortStatus.QC_RECOVERY.value)
+            return ToolResult(
+                ok=False,
+                error_code=ErrorCode.ERR_PATIENT_LEAKAGE_DETECTED,
+                message=(
+                    f"检测到 {len(leaked_ids)} 例患者同时存在于 INTERNAL_TRAIN 与 EXTERNAL_TEST 批次（{leaked_ids[:5]}），"
+                    "为防止外部验证集数据泄露已强制阻断放行。"
+                ),
+                data={"batch_id": batch_id, "batch_role": b_role, "leaked_pseudo_ids": leaked_ids},
+            )
+
+        # If action_type is exclude_duplicates and clean_cases exist, allow proceeding after same-role duplicates were isolated
         if (
             not qc_res.ok
             and qc_res.error_code == ErrorCode.ERR_DUPLICATE_PATIENT_ACROSS_BATCH
@@ -272,9 +315,28 @@ class CohortStateMachine:
             qc_res = ToolResult(
                 ok=True,
                 error_code=None,
-                message=f"PI 已确认隔离跨批次重复患者，剩余 {len(qc_res.data['clean_cases'])} 例有效序列放行。",
+                message=f"PI 已确认隔离同角色跨批次重复患者，剩余 {len(qc_res.data['clean_cases'])} 例有效序列放行。",
                 data=qc_res.data,
-                warnings=qc_res.warnings + ["已按 PI 指令隔离跨批次重复患者。"],
+                warnings=qc_res.warnings + ["已按 PI 指令隔离同角色跨批次重复患者。"],
+            )
+
+        # Persist clean cases after QC recovery recheck
+        csv_align = qc_res.data.get("csv_alignment", {})
+        pseudo_to_group = csv_align.get("pseudo_to_group", {})
+        for c in qc_res.data.get("clean_cases", []):
+            self.store.upsert_case(
+                cohort_id=cohort_id,
+                batch_id=batch_id,
+                pseudo_id=c["pseudo_id"],
+                patient_hash=c["patient_hash"],
+                series_instance_uid=c["series_instance_uid"],
+                desensitized_dir=c["desensitized_dir"],
+                manufacturer=c["manufacturer"],
+                slice_thickness_mm=c["slice_thickness_mm"],
+                convolution_kernel=c["convolution_kernel"],
+                slice_count=c["slice_count"],
+                clinical_group=pseudo_to_group.get(c["pseudo_id"]) or c.get("clinical_group"),
+                imaging_status=CaseImagingStatus.PENDING.value,
             )
 
         if qc_res.ok:

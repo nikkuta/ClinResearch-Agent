@@ -24,8 +24,13 @@
 - [01-product-definition.md](./docs/01-product-definition.md) — 一页产品定义
 - [02-user-flow-and-state-machine.md](./docs/02-user-flow-and-state-machine.md) — 核心用户流程与状态机
 - [03-architecture-and-contracts.md](./docs/03-architecture-and-contracts.md) — 系统架构、工具契约与模型选型
-- [04-eval-baseline.md](./docs/04-eval-baseline.md) — 五维离线评测与小模型选型实测基线
+- [04-eval-baseline.md](./docs/04-eval-baseline.md) — 五维离线评测与小模型选型实测基线（19 题标准集 + 22 题高难对抗集，21 个测试文件 / 51 个测试函数）
 - [05-metrics-and-rbac.md](./docs/05-metrics-and-rbac.md) — RBAC 权限矩阵、跨模块状态回退与埋点事件字典
+- [06-commercial-upgrade-v1.1.md](./docs/06-commercial-upgrade-v1.1.md) — v1.1 商业级升级（异步任务、隐私硬锁、三栏联动工作台）
+- [07-v1.2-research-modeling.md](./docs/07-v1.2-research-modeling.md) — v1.2 论文级确定性建模（ICC、LASSO、三模型 DeLong/DCA、生存分析、论文骨架）
+- [08-v1.3-mpr-3d-qc-report.md](./docs/08-v1.3-mpr-3d-qc-report.md) — v1.3 三视图 MPR、纯 CPU 3D 表面模型/STL 与单病例分割质控 HTML 报告
+- [09-v1.4-14b-evals-and-polish.md](./docs/09-v1.4-14b-evals-and-polish.md) — v1.4 14B 评测矩阵、thinking 开关与安全学术润色/分割质控顾问
+- [10-v1.5-skill-registry-and-extensions.md](./docs/10-v1.5-skill-registry-and-extensions.md) — v1.5 插件化 Skill Registry、中英安全互译与组会汇报 PPTX 导出
 - 分模块详细 PRD：[M1](./docs/modules/m1-cohort-batch.md) | [M2](./docs/modules/m2-qc-desensitize.md) | [M3](./docs/modules/m3-intent-model-dispatch.md) | [M4](./docs/modules/m4-roi-review-refine.md) | [M5](./docs/modules/m5-stats-plot-chat.md) | [M6](./docs/modules/m6-audit-export.md)
 
 ---

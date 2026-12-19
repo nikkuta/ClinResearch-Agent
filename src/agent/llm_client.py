@@ -194,7 +194,7 @@ class LLMClient:
                 }
                 if json_mode:
                     payload["format"] = "json"
-                if self.supports_thinking or enable_thinking is not None:
+                if self.supports_thinking:
                     ollama_think = self.default_thinking if enable_thinking is None else bool(enable_thinking)
                     payload["think"] = ollama_think
                     use_thinking = ollama_think

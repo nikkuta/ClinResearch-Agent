@@ -48,7 +48,7 @@
 
 | 字段名 | 数据类型 | 来源 | 校验规则 | 允许进入 LLM |
 | :--- | :--- | :--- | :--- | :---: |
-| `manifest_version` | `string` | 系统常量 (`"1.0"`) | 必填 | 是 |
+| `manifest_version` | `string` | 系统常量 (`APP_VERSION = "1.5.0"`) | 必填 | 是 |
 | `cohort_id` | `string` | SQLite | 必填 | 是 |
 | `exported_at` | `string` (ISO-8601) | 后端生成 | 必填 | 是 |
 | `exported_by_role` | `PI` | RBAC 校验 | 正式归档必须为 `PI` | 否 |

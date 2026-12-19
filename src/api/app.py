@@ -20,6 +20,7 @@ from src.agent.seg_qc_advisor import advise_seg_qc
 from src.core.audit import export_reproducible_bundle
 from src.core.cache_store import CacheStore
 from src.core.contracts import (
+    APP_VERSION,
     NON_DIAGNOSTIC_DISCLAIMER,
     BatchStatus,
     CaseImagingStatus,
@@ -41,9 +42,7 @@ from src.skills.translation import translate_with_numeric_guard
 from src.tools.imaging_runner import (
     assess_image_quality,
     dicom_series_to_nifti,
-    get_nifti_slice_count,
     load_model_registry,
-    render_slice_preview_png,
     run_imaging_pipeline_for_case,
 )
 from src.tools.mesh_exporter import extract_case_surface_meshes
@@ -234,7 +233,7 @@ def create_app(
     llm_client = LLMClient(gpu_mutex=gpu_mutex, offline_mode=use_offline, privacy_mode=eff_privacy)
     skill_registry = SkillRegistry(privacy_mode=eff_privacy)
 
-    app = FastAPI(title="ClinResearch Agent", version="1.3.0")
+    app = FastAPI(title="ClinResearch Agent", version=APP_VERSION)
     static_dir = WEB_DIR / "static"
     if static_dir.exists():
         from fastapi.staticfiles import StaticFiles
@@ -245,6 +244,54 @@ def create_app(
     app.state.gpu_mutex = gpu_mutex
     app.state.job_manager = job_manager
     app.state.work_dir = base_work
+
+    def _require_pi_http(role: UserRole, action: str, *, cohort_id: str | None = None, batch_id: str | None = None) -> None:
+        if role != UserRole.PI:
+            store.record_event(
+                event_name="permission_denied",
+                operator_role=role.value,
+                cohort_id=cohort_id,
+                batch_id=batch_id,
+                payload={"attempted_action": action, "required_role": UserRole.PI.value},
+            )
+            raise HTTPException(
+                status_code=403,
+                detail=ToolResult(
+                    ok=False,
+                    error_code=ErrorCode.ERR_PERMISSION_DENIED,
+                    message=f"当前角色（{role.value}）无权执行「{action}」，请切换为主研究者（PI）。",
+                ).model_dump(),
+            )
+
+    def _is_path_under(root: Path, candidate: Path) -> bool:
+        try:
+            return candidate.resolve().is_relative_to(root.resolve())
+        except OSError:
+            return False
+
+    def _get_scoped_roi(cohort_id: str, pseudo_id: str, roi_id: str) -> dict[str, Any]:
+        roi = store.get_roi(roi_id)
+        if not roi or roi.get("cohort_id") != cohort_id or roi.get("pseudo_id") != pseudo_id:
+            raise HTTPException(status_code=404, detail="ROI not found for specified cohort/case")
+        return roi
+
+    def _require_skill_enabled(skill_id: str) -> dict[str, Any] | None:
+        skill = skill_registry.get_skill(skill_id, privacy_mode=eff_privacy)
+        if skill is None:
+            return ToolResult(ok=False, error_code=ErrorCode.ERR_EMPTY_INPUT, message=f"未找到科研技能: {skill_id}").model_dump()
+        if skill.get("blocked_by_privacy"):
+            return ToolResult(
+                ok=False,
+                error_code=ErrorCode.ERR_PRIVACY_MODE_BLOCKED,
+                message=f"当前为 LOCAL_ONLY 纯离线模式，已阻断调用技能「{skill['name']}」。",
+            ).model_dump()
+        if not skill.get("enabled"):
+            return ToolResult(
+                ok=False,
+                error_code=ErrorCode.ERR_PERMISSION_DENIED,
+                message=f"技能「{skill['name']}」当前已停用，请先在科研技能中心启用后再调用。",
+            ).model_dump()
+        return None
 
     def _run_batch_imaging_core(
         cohort_id: str,
@@ -384,7 +431,7 @@ def create_app(
     def health() -> dict[str, Any]:
         return {
             "ok": True,
-            "version": "1.1.0",
+            "version": APP_VERSION,
             "privacy_mode": eff_privacy.value,
             "disclaimer": NON_DIAGNOSTIC_DISCLAIMER,
             "gpu_active_jobs": gpu_mutex.active_count(),
@@ -403,7 +450,11 @@ def create_app(
         return sm.create_cohort(name=req.name, description=req.description, role=role).model_dump()
 
     @app.post("/api/cohorts/{cohort_id}/clinical-csv")
-    def attach_cohort_csv(cohort_id: str, req: CohortCSVReq) -> dict[str, Any]:
+    def attach_cohort_csv(
+        cohort_id: str, req: CohortCSVReq, x_user_role: str | None = Header(default="PI")
+    ) -> dict[str, Any]:
+        role = _parse_role(x_user_role)
+        _require_pi_http(role, "绑定队列级统一临床基线表", cohort_id=cohort_id)
         if not store.get_cohort(cohort_id):
             raise HTTPException(status_code=404, detail="Cohort not found")
         updated = store.set_cohort_clinical_csv(
@@ -452,7 +503,9 @@ def create_app(
         return out
 
     @app.post("/api/cohorts/{cohort_id}/recover")
-    def recover_tasks(cohort_id: str) -> dict[str, Any]:
+    def recover_tasks(cohort_id: str, x_user_role: str | None = Header(default="PI")) -> dict[str, Any]:
+        role = _parse_role(x_user_role)
+        _require_pi_http(role, "执行中断批次断点续传扫描", cohort_id=cohort_id)
         return sm.recover_interrupted_tasks(cohort_id).model_dump()
 
     @app.post("/api/cohorts/{cohort_id}/unlock-model")
@@ -549,6 +602,8 @@ def create_app(
             raise HTTPException(status_code=404, detail="Batch not found")
         if batch["status"] == BatchStatus.QC_BLOCKED.value:
             return ToolResult(ok=False, error_code=ErrorCode.ERR_BATCH_EFFECT_HIGH, message="该批次质控未通过，禁止启动下游影像推理。")
+        if not req.selected_model_ids:
+            return ToolResult(ok=False, error_code=ErrorCode.ERR_EMPTY_INPUT, message="请至少选择一个影像模型后再启动推理。")
         registry = load_model_registry()
         primary_model = "monai_lung_nodule" if "monai_lung_nodule" in req.selected_model_ids else req.selected_model_ids[0]
         version = registry.get(primary_model, {}).get("version", "1.0.0")
@@ -586,9 +641,13 @@ def create_app(
         return {"ok": True, "job": job}
 
     @app.post("/api/jobs/{job_id}/cancel")
-    def cancel_job(job_id: str) -> dict[str, Any]:
-        if not job_manager.request_cancel(job_id):
+    def cancel_job(job_id: str, x_user_role: str | None = Header(default="PI")) -> dict[str, Any]:
+        role = _parse_role(x_user_role)
+        job = job_manager.get_job(job_id)
+        if not job:
             raise HTTPException(status_code=404, detail="Job not found")
+        _require_pi_http(role, "取消异步影像推理任务", cohort_id=job.get("cohort_id"), batch_id=job.get("batch_id"))
+        job_manager.request_cancel(job_id)
         return {"ok": True, "message": "已发出安全取消指令，将在当前病例完成后停止并保留已完成缓存。"}
 
     # --- M4: Synchronized Viewer, Image Quality QC & ROI Review/Refinement ---
@@ -642,9 +701,8 @@ def create_app(
         lung_p = resolve_lung_mask_path(case_row, base_work)
         roi_mask_p = None
         if roi_id:
-            r = store.get_roi(roi_id)
-            if r:
-                roi_mask_p = r["mask_path"]
+            r = _get_scoped_roi(cohort_id, pseudo_id, roi_id)
+            roi_mask_p = r["mask_path"]
 
         eff_idx = slice_index if slice_index is not None else slice_z
         eff_show_roi = show_mask if show_mask is not None else show_roi
@@ -653,14 +711,16 @@ def create_app(
         if lung_labels:
             parsed_lung_labels = {int(tok.strip()) for tok in lung_labels.split(",") if tok.strip().isdigit()}
 
-        lbl_tag = lung_labels.replace(",", "-") if lung_labels else "all"
+        lbl_tag = "-".join(str(x) for x in sorted(parsed_lung_labels)) if parsed_lung_labels else "all"
+        safe_pid = Path(pseudo_id).name
+        safe_rid = Path(roi_id).name if roi_id else "none"
         cache_tag = (
-            f"{pseudo_id}_{plane}_{eff_idx if eff_idx is not None else 'mid'}_"
-            f"{roi_id or 'none'}_w{int(window_width)}_l{int(window_level)}_"
+            f"{safe_pid}_{plane}_{eff_idx if eff_idx is not None else 'mid'}_"
+            f"{safe_rid}_w{int(window_width)}_l{int(window_level)}_"
             f"r{int(eff_show_roi)}_{int(eff_roi_alpha * 100)}_"
             f"g{int(show_lung)}_{int(lung_alpha * 100)}_{lbl_tag}"
         )
-        out_png = base_work / "previews" / cohort_id / f"{cache_tag}.png"
+        out_png = base_work / "previews" / Path(cohort_id).name / f"{cache_tag}.png"
         res = render_mpr_slice_png(
             nifti_p,
             out_png,
@@ -709,9 +769,8 @@ def create_app(
         lung_p = resolve_lung_mask_path(case_row, base_work) if include_lung else None
         roi_mask_p = None
         if roi_id:
-            r = store.get_roi(roi_id)
-            if r:
-                roi_mask_p = r["mask_path"]
+            r = _get_scoped_roi(cohort_id, pseudo_id, roi_id)
+            roi_mask_p = r["mask_path"]
         else:
             case_rois = store.list_rois(cohort_id, pseudo_id=pseudo_id)
             if case_rois:
@@ -719,7 +778,7 @@ def create_app(
                 roi_id = target["roi_id"]
                 roi_mask_p = target["mask_path"]
 
-        mesh_dir = base_work / "meshes" / cohort_id / pseudo_id
+        mesh_dir = base_work / "meshes" / Path(cohort_id).name / Path(pseudo_id).name
         res = extract_case_surface_meshes(
             nifti_path=case_row["nifti_path"],
             output_dir=mesh_dir,
@@ -747,9 +806,8 @@ def create_app(
         lung_p = resolve_lung_mask_path(case_row, base_work)
         roi_mask_p = None
         if roi_id:
-            r = store.get_roi(roi_id)
-            if r:
-                roi_mask_p = r["mask_path"]
+            r = _get_scoped_roi(cohort_id, pseudo_id, roi_id)
+            roi_mask_p = r["mask_path"]
         else:
             case_rois = store.list_rois(cohort_id, pseudo_id=pseudo_id)
             if case_rois:
@@ -757,7 +815,7 @@ def create_app(
                 roi_id = t_roi["roi_id"]
                 roi_mask_p = t_roi["mask_path"]
 
-        mesh_dir = base_work / "meshes" / cohort_id / pseudo_id
+        mesh_dir = base_work / "meshes" / Path(cohort_id).name / Path(pseudo_id).name
         res = extract_case_surface_meshes(
             nifti_path=case_row["nifti_path"],
             output_dir=mesh_dir,
@@ -789,7 +847,7 @@ def create_app(
         case_row = cases[0]
         lung_p = resolve_lung_mask_path(case_row, base_work)
 
-        roi = store.get_roi(roi_id) if roi_id else None
+        roi = _get_scoped_roi(cohort_id, pseudo_id, roi_id) if roi_id else None
         if roi is None:
             case_rois = store.list_rois(cohort_id, pseudo_id=pseudo_id)
             if not case_rois:
@@ -799,7 +857,7 @@ def create_app(
         res = generate_seg_qc_html_report(
             nifti_path=case_row["nifti_path"],
             mask_path=roi["mask_path"],
-            output_dir=base_work / "qc_reports" / cohort_id,
+            output_dir=base_work / "qc_reports" / Path(cohort_id).name,
             pseudo_id=pseudo_id,
             roi_id=roi["roi_id"],
             roi_mask_hash=roi.get("roi_mask_hash", ""),
@@ -827,15 +885,15 @@ def create_app(
         case_row = cases[0]
         lung_p = resolve_lung_mask_path(case_row, base_work)
 
-        roi = store.get_roi(roi_id) if roi_id else None
+        roi = _get_scoped_roi(cohort_id, pseudo_id, roi_id) if roi_id else None
         if roi is None:
             case_rois = store.list_rois(cohort_id, pseudo_id=pseudo_id)
             if not case_rois:
                 raise HTTPException(status_code=404, detail="No ROI found for case")
             roi = next((r for r in case_rois if r.get("is_target_nodule")), case_rois[0])
 
-        out_dir = base_work / "qc_reports" / cohort_id
-        html_p = out_dir / f"{pseudo_id}_{roi['roi_id']}_分割质控报告.html"
+        out_dir = base_work / "qc_reports" / Path(cohort_id).name
+        html_p = out_dir / f"{Path(pseudo_id).name}_{Path(roi['roi_id']).name}_分割质控报告.html"
         if not html_p.exists():
             res = generate_seg_qc_html_report(
                 nifti_path=case_row["nifti_path"],
@@ -898,6 +956,10 @@ def create_app(
         case_rois = store.list_rois(cohort_id, pseudo_id=roi["pseudo_id"])
         if all(r["status"] == ROIStatus.REJECTED_FP.value for r in case_rois):
             store.deactivate_case_features(cohort_id, roi["pseudo_id"])
+        status_changed = new_status != roi["status"]
+        target_changed = bool(is_target) != bool(roi.get("is_target_nodule", False))
+        lobe_changed = bool(req.lobe_override and req.lobe_override != roi["lobe_label"])
+        if status_changed or target_changed or lobe_changed:
             store.update_cohort(cohort_id, report_stale=True)
 
         store.record_event(
@@ -1070,8 +1132,12 @@ def create_app(
 
         if res.ok:
             summary = build_safe_stats_summary(res.data)
-            assert check_non_diagnostic_compliance(summary).ok
-            assert verify_numeric_consistency(summary, res.data).ok
+            comp_res = check_non_diagnostic_compliance(summary)
+            if not comp_res.ok:
+                return comp_res.model_dump()
+            num_res = verify_numeric_consistency(summary, res.data)
+            if not num_res.ok:
+                return num_res.model_dump()
             res.data["summary_text"] = summary
             store.save_stats_run(
                 cohort_id=cohort_id,
@@ -1151,6 +1217,7 @@ def create_app(
         cohort_id: str, req: ICCImportMasksReq, x_user_role: str | None = Header(default="PI")
     ) -> dict[str, Any]:
         role = _parse_role(x_user_role)
+        _require_pi_http(role, "导入第二观察者 ICC 复勾掩膜", cohort_id=cohort_id)
         from src.tools.icc_stability import import_second_observer_masks
 
         res = import_second_observer_masks(
@@ -1173,6 +1240,7 @@ def create_app(
         cohort_id: str, req: ICCReq, x_user_role: str | None = Header(default="PI")
     ) -> dict[str, Any]:
         role = _parse_role(x_user_role)
+        _require_pi_http(role, "运行 ICC 稳定性评估", cohort_id=cohort_id)
         from src.tools.icc_stability import run_icc_stability
 
         pq_path = store.feature_parquet_path(cohort_id)
@@ -1213,6 +1281,7 @@ def create_app(
         cohort_id: str, req: ModelingReq, x_user_role: str | None = Header(default="PI")
     ) -> dict[str, Any]:
         role = _parse_role(x_user_role)
+        _require_pi_http(role, "运行论文级预测建模与生存分析", cohort_id=cohort_id)
         from src.tools.modeling_engine import run_research_modeling
 
         cohort = store.get_cohort(cohort_id) or {}
@@ -1267,6 +1336,7 @@ def create_app(
         cohort_id: str, req: ManuscriptReq, x_user_role: str | None = Header(default="PI")
     ) -> dict[str, Any]:
         role = _parse_role(x_user_role)
+        _require_pi_http(role, "生成纳排流程图与论文骨架", cohort_id=cohort_id)
         from src.tools.manuscript_generator import generate_manuscript_and_flowchart
 
         out_dir = base_work / "manuscript" / cohort_id
@@ -1298,12 +1368,14 @@ def create_app(
     @app.post("/api/cohorts/{cohort_id}/export")
     def export_bundle(cohort_id: str, x_user_role: str | None = Header(default="PI")) -> dict[str, Any]:
         role = _parse_role(x_user_role)
+        cohort = store.get_cohort(cohort_id)
+        recorded_llm = (cohort or {}).get("metadata", {}).get("llm_model_name")
         res = export_reproducible_bundle(
             store=store,
             cohort_id=cohort_id,
             output_dir=base_work / "exports",
             operator_role=role,
-            llm_model_name=llm_client.model_name,
+            llm_model_name=recorded_llm or llm_client.model_name,
         )
         if res.error_code == ErrorCode.ERR_PERMISSION_DENIED:
             raise HTTPException(status_code=403, detail=res.model_dump())
@@ -1311,7 +1383,8 @@ def create_app(
 
     @app.get("/api/cohorts/{cohort_id}/export/download")
     def download_bundle(cohort_id: str) -> FileResponse:
-        zip_path = base_work / "exports" / f"{cohort_id}_repro_bundle.zip"
+        safe_cid = Path(cohort_id).name
+        zip_path = base_work / "exports" / f"{safe_cid}_repro_bundle.zip"
         if not zip_path.exists():
             raise HTTPException(status_code=404, detail="Export bundle not found; run POST /export first.")
         return FileResponse(str(zip_path), media_type="application/zip", filename=zip_path.name)
@@ -1327,12 +1400,19 @@ def create_app(
         return ToolResult(ok=True, message="已加载插件化科研技能注册表。", data={"skills": skills, "privacy_mode": eff_privacy.value}).model_dump()
 
     @app.patch("/api/skills/{skill_id}")
-    def toggle_skill(skill_id: str, req: SkillToggleReq) -> dict[str, Any]:
+    def toggle_skill(
+        skill_id: str, req: SkillToggleReq, x_user_role: str | None = Header(default="PI")
+    ) -> dict[str, Any]:
+        role = _parse_role(x_user_role)
+        _require_pi_http(role, f"切换科研技能开关 ({skill_id})")
         res = skill_registry.set_enabled(skill_id, req.enabled)
         return res.model_dump()
 
     @app.post("/api/skills/manuscript-polish")
     def run_manuscript_polish(req: ManuscriptPolishReq) -> dict[str, Any]:
+        blocked = _require_skill_enabled("manuscript_polish")
+        if blocked:
+            return blocked
         res = polish_manuscript_draft(
             original_markdown=req.original_markdown,
             deterministic_facts=req.deterministic_facts,
@@ -1344,6 +1424,9 @@ def create_app(
 
     @app.post("/api/skills/seg-qc-advisor")
     def run_seg_qc_advisor(req: SegQCAdvisorReq) -> dict[str, Any]:
+        blocked = _require_skill_enabled("seg_qc_advisor")
+        if blocked:
+            return blocked
         res = advise_seg_qc(
             seg_qc=req.seg_qc,
             question=req.question,
@@ -1354,6 +1437,9 @@ def create_app(
 
     @app.post("/api/skills/translate")
     def run_safe_translate(req: TranslateReq) -> dict[str, Any]:
+        blocked = _require_skill_enabled("medical_translation_safe")
+        if blocked:
+            return blocked
         res = translate_with_numeric_guard(
             text=req.text,
             direction=req.direction,
@@ -1363,7 +1449,13 @@ def create_app(
         return res.model_dump()
 
     @app.post("/api/skills/ppt-export")
-    def run_ppt_export(req: PPTExportReq) -> dict[str, Any]:
+    def run_ppt_export(req: PPTExportReq, x_user_role: str | None = Header(default="PI")) -> dict[str, Any]:
+        role = _parse_role(x_user_role)
+        _require_pi_http(role, "导出组会汇报 PPTX", cohort_id=req.cohort_id)
+        blocked = _require_skill_enabled("research_ppt_export")
+        if blocked:
+            return blocked
+        safe_figs = [p for p in req.figure_paths if _is_path_under(base_work, Path(p))]
         out_path = base_work / "exports" / f"{Path(req.cohort_id).name}_research_report.pptx"
         cohort_sum = {**req.cohort_summary, "cohort_id": req.cohort_id}
         res = export_research_ppt(
@@ -1371,7 +1463,7 @@ def create_app(
             title=req.title,
             cohort_summary=cohort_sum,
             stats_result=req.stats_result,
-            figure_paths=req.figure_paths,
+            figure_paths=safe_figs,
             seg_qc_summary=req.seg_qc_summary,
         )
         return res.model_dump()

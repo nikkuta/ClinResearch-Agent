@@ -189,7 +189,13 @@ def answer_methodology_question(
             "user_prompt": json.dumps({"question": q, "deterministic_stats": safe_stats}, ensure_ascii=False),
         }
         if enable_thinking is not None:
-            chat_kwargs["enable_thinking"] = enable_thinking
+            import inspect
+
+            chat_params = inspect.signature(client.chat).parameters
+            if "enable_thinking" in chat_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in chat_params.values()
+            ):
+                chat_kwargs["enable_thinking"] = enable_thinking
         resp = client.chat(**chat_kwargs)
         if resp["ok"] and resp["content"].strip():
             cand = resp["content"].strip()

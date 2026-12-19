@@ -50,7 +50,7 @@ def polish_manuscript_draft(
     deterministic_facts: dict[str, Any] | None = None,
     style: str = "zh_academic",
     llm_client: LLMClient | None = None,
-    enable_thinking: bool | None = True,
+    enable_thinking: bool | None = False,
 ) -> ToolResult:
     """Polish deterministic manuscript markdown with strict dual guardrails and seamless fallback."""
     orig = (original_markdown or "").strip()

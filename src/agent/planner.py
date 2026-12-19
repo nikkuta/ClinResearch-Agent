@@ -186,22 +186,22 @@ def parse_incremental_recompute_query(query: str) -> ToolResult:
     filters: dict[str, Any] = {}
     # Parse lower-bound slice thickness: e.g. "不要薄层小于 1.0mm" or "层厚 >= 1.0mm"
     m_min_thick = re.search(
-        r"(?:不要(?:薄层)?|剔除).{0,6}(?:小于|<)\s*(\d+(?:\.\d+)?)\s*mm|层厚\s*(?:>=|>|大于等于)\s*(\d+(?:\.\d+)?)\s*mm",
+        r"(?:不要(?:薄层)?|剔除|排除).{0,6}(?:小于|<)\s*(\d+(?:\.\d+)?)\s*mm|层厚\s*(?:>=|>|大于等于)\s*(\d+(?:\.\d+)?)\s*mm",
         q,
         flags=re.IGNORECASE,
     )
     if m_min_thick:
         val_str = m_min_thick.group(1) or m_min_thick.group(2)
-        if not re.search(r"剔除\s*层厚\s*(?:>|>=)", q, flags=re.IGNORECASE):
+        if not re.search(r"(?:剔除|排除)\s*层厚\s*(?:>|>=)", q, flags=re.IGNORECASE):
             filters["min_slice_thickness_mm"] = float(val_str)
 
     # Parse upper-bound slice thickness: e.g. "剔除层厚 > 2mm" or "层厚 <= 1.5mm"
     m_max_thick = re.search(
-        r"(?:剔除|排除).{0,6}层厚\s*(?:>|>=|大于|超过)\s*(\d+(?:\.\d+)?)\s*mm|层厚\s*(?:<=|小于等于|<|小于)\s*(\d+(?:\.\d+)?)\s*mm",
+        r"(?:剔除|排除).{0,6}层厚\s*(?:>|>=|大于|超过)\s*(\d+(?:\.\d+)?)\s*mm|(?<!不要)(?<!剔除)(?<!排除)(?<!不要薄层)层厚\s*(?:<=|小于等于|<|小于)\s*(\d+(?:\.\d+)?)\s*mm",
         q,
         flags=re.IGNORECASE,
     )
-    if m_max_thick:
+    if m_max_thick and not (m_min_thick and re.search(r"(?:不要|剔除|排除).{0,6}(?:小于|<)\s*\d+(?:\.\d+)?\s*mm", q, flags=re.IGNORECASE)):
         val_str = m_max_thick.group(1) or m_max_thick.group(2)
         filters["max_slice_thickness_mm"] = float(val_str)
 
@@ -224,7 +224,7 @@ def parse_incremental_recompute_query(query: str) -> ToolResult:
         elif re.search(rf"(?<![A-Za-z])(?:{alias_pat})(?![A-Za-z])", q, flags=re.IGNORECASE):
             filters.setdefault("manufacturer", []).append(mfr)
 
-    # Parse lobe filter
+    # Parse lobe include/exclude filters
     lobe_aliases = {
         "RUL": ("RUL", "右上叶"),
         "RML": ("RML", "右中叶"),
@@ -233,7 +233,10 @@ def parse_incremental_recompute_query(query: str) -> ToolResult:
         "LLL": ("LLL", "左下叶"),
     }
     for code, aliases in lobe_aliases.items():
-        if any(a.lower() in q.lower() for a in aliases):
+        alias_pat = "|".join(re.escape(a) for a in aliases)
+        if re.search(rf"(?:剔除|排除|不要|别用|去掉|不看|不含).{{0,8}}(?:{alias_pat})", q, flags=re.IGNORECASE):
+            filters.setdefault("exclude_lobe_label", []).append(code)
+        elif any(a.lower() in q.lower() for a in aliases):
             filters.setdefault("lobe_label", []).append(code)
 
     # Parse volume filter: e.g. "体积 >= 100"

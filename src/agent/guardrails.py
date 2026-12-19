@@ -100,8 +100,8 @@ def verify_numeric_consistency(text: str, deterministic_facts: dict[str, Any]) -
     allowed: set[float] = {0.0, 0.05, 1.0, 5.0, 100.0, 300.0, 600.0}  # standard alpha=0.05, min_n=5, dpi constants
     _collect_allowed_numbers(deterministic_facts, allowed)
 
-    # Extract numbers (skipping identifiers like SUBJ_001, ROI_01, Table 1, v1.0, GroupKFold-5)
-    cleaned = re.sub(r"\b(?:SUBJ|ROI|COH|BAT|STAT|Table|v|GroupKFold)[_-]?\d+(?:\.\d+)?\b", "", text)
+    # Extract numbers (skipping identifiers like SUBJ_001, ROI_01, Table 1, Figure 2, Fig 1, v1.0, GroupKFold-5)
+    cleaned = re.sub(r"\b(?:SUBJ|ROI|COH|BAT|STAT|Table|Figure|Fig|v|GroupKFold)[_-]?\d+(?:\.\d+)?\b", "", text)
     raw_matches = re.findall(r"(?<![A-Za-z_])-?\d+(?:\.\d+)?%?", cleaned)
 
     unmatched: list[str] = []

@@ -36,7 +36,7 @@ def resolve_lung_mask_path(case_row: dict[str, Any], base_work: Path) -> Path | 
     batch_id = case_row.get("batch_id")
     pseudo_id = case_row.get("pseudo_id")
     if cohort_id and batch_id and pseudo_id:
-        cand = base_work / "imaging" / cohort_id / batch_id / pseudo_id / "rois" / f"{pseudo_id}_lung_lobes.nii.gz"
+        cand = base_work / "batches" / cohort_id / batch_id / "imaging" / pseudo_id / "rois" / f"{pseudo_id}_lung_lobes.nii.gz"
         if cand.exists():
             return cand
     return None

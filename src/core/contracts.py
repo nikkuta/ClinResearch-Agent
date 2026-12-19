@@ -8,6 +8,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+APP_VERSION = "1.5.0"
+
 NON_DIAGNOSTIC_DISCLAIMER = (
     "本工具仅用于医学影像科研定量分析与统计学辅助，不提供任何临床诊断、良恶性定性或治疗建议；"
     "学术结论由研究者自负。"

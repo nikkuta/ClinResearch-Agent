@@ -13,6 +13,7 @@ import pandas as pd
 
 from src.core.cache_store import CacheStore
 from src.core.contracts import (
+    APP_VERSION,
     FORCED_OVERRIDE_TAG,
     NON_DIAGNOSTIC_DISCLAIMER,
     CohortStatus,
@@ -23,12 +24,20 @@ from src.core.contracts import (
 
 _FORBIDDEN_PII_COLUMNS = {
     "patientname",
+    "patientsname",
     "patientbirthdate",
+    "patientage",
+    "patientsex",
     "institutionname",
+    "institutionaddress",
     "raw_patient_id",
     "patientid",
     "patientaddress",
     "patienttelephonenumbers",
+    "accessionnumber",
+    "studydate",
+    "seriesdate",
+    "acquisitiondate",
 }
 
 
@@ -217,7 +226,7 @@ def export_reproducible_bundle(
             bundle_files[f"figures/{icc_fig.name}"] = icc_fig
 
     latest_mod = store.get_latest_modeling_run(cohort_id)
-    mod_res = (latest_mod or {}).get("result", {})
+    mod_res = (latest_mod or {}).get("result", {}) if latest_mod and not latest_mod.get("stale") else {}
     if mod_res:
         for key, arc in (
             ("modeling_summary_path", "modeling/modeling_summary.json"),
@@ -343,7 +352,7 @@ def export_reproducible_bundle(
     from src.core.security import get_privacy_mode
 
     manifest = {
-        "manifest_version": "1.2",
+        "manifest_version": APP_VERSION,
         "cohort_id": cohort_id,
         "cohort_name": cohort["name"],
         "exported_at": datetime.now(timezone.utc).isoformat(),

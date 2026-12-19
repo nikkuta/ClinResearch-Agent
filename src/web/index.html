@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ClinResearch Agent v1.1 — 三栏联动非诊断医学影像科研工作台</title>
+  <title>ClinResearch Agent v1.5 — 三栏联动非诊断医学影像科研工作台</title>
   <style>
     :root {
       --bg: #0b1120; --panel: #111827; --card: #1e293b; --ink: #f1f5f9;
@@ -114,7 +114,7 @@
           <div class="step-item">1. 在右栏创建或选择研究队列 (Cohort)</div>
         </div>
         <div id="chatMessages" class="chat-box">
-          <div class="msg agent">欢迎使用 ClinResearch Agent v1.3。支持三视图 MPR 同步阅片、纯 CPU 3D 表面模型与单病例分割质控 HTML 报告。输入自然语言科研意图、筛选追问或方法学问题开始分析。</div>
+          <div class="msg agent">欢迎使用 ClinResearch Agent v1.5。支持三视图 MPR 同步阅片、纯 CPU 3D 表面模型、单病例分割质控 HTML 报告与插件化科研技能中心。输入自然语言科研意图、筛选追问或方法学问题开始分析。</div>
         </div>
         <div class="row">
           <input id="dialogueInput" placeholder="输入科研意图 / 追问筛选 / 方法学讨论..." style="flex:1" onkeydown="if(event.key==='Enter') sendDialogue()" />
@@ -400,11 +400,30 @@
     };
     const role = () => document.getElementById('roleSelect').value;
 
+    function escapeHtml(val) {
+      return String(val == null ? '' : val)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
     async function api(path, method='GET', body=null) {
       const opts = { method, headers: { 'Content-Type': 'application/json', 'X-User-Role': role() } };
       if (body) opts.body = JSON.stringify(body);
       const r = await fetch(path, opts);
-      return await r.json();
+      let data = {};
+      try {
+        data = await r.json();
+      } catch (e) {
+        return { ok: false, message: `HTTP ${r.status} 响应解析失败` };
+      }
+      if (!r.ok && data && typeof data === 'object' && 'detail' in data) {
+        if (data.detail && typeof data.detail === 'object') return data.detail;
+        return { ok: false, message: String(data.detail || `HTTP ${r.status}`) };
+      }
+      return data;
     }
 
     function addMsg(who, text) {
@@ -444,7 +463,7 @@
       const res = await api('/api/cohorts');
       const sel = document.getElementById('cohortSelect');
       sel.innerHTML = '<option value="">选择研究队列...</option>' +
-        (res.cohorts || []).map(c => `<option value="${c.cohort_id}" ${c.cohort_id===currentCohortId?'selected':''}>${c.name} (${c.cohort_id})</option>`).join('');
+        (res.cohorts || []).map(c => `<option value="${escapeHtml(c.cohort_id)}" ${c.cohort_id===currentCohortId?'selected':''}>${escapeHtml(c.name)} (${escapeHtml(c.cohort_id)})</option>`).join('');
       if (currentCohortId) await selectCohort(currentCohortId);
     }
 
@@ -461,17 +480,29 @@
 
     async function selectCohort(cid) {
       if (!cid) return;
+      const cohortChanged = cid !== currentCohortId;
       currentCohortId = cid;
+      if (cohortChanged) {
+        currentBatchId = null;
+        viewerState.pseudo_id = null;
+        viewerState.roi_id = null;
+        meshState.data = null;
+      }
       const d = await api(`/api/cohorts/${cid}`);
+      if (!d.ok || !d.cohort) return;
       document.getElementById('cohortStatusBadge').textContent = d.cohort.status + (d.cohort.report_stale ? ' · STALE' : '');
-      if (d.batches.length) currentBatchId = d.batches[d.batches.length - 1].batch_id;
+      currentBatchId = d.batches.length ? d.batches[d.batches.length - 1].batch_id : null;
       const csel = document.getElementById('caseSelect');
       csel.innerHTML = '<option value="">选择病例</option>' +
-        (d.cases || []).map(c => `<option value="${c.pseudo_id}" ${c.pseudo_id===viewerState.pseudo_id?'selected':''}>${c.pseudo_id} (${c.clinical_group || '无组'})</option>`).join('');
+        (d.cases || []).map(c => `<option value="${escapeHtml(c.pseudo_id)}" ${c.pseudo_id===viewerState.pseudo_id?'selected':''}>${escapeHtml(c.pseudo_id)} (${escapeHtml(c.clinical_group || '无组')})</option>`).join('');
+      if (viewerState.pseudo_id && !(d.cases || []).some(c => c.pseudo_id === viewerState.pseudo_id)) {
+        viewerState.pseudo_id = null;
+        viewerState.roi_id = null;
+      }
       if (!viewerState.pseudo_id && d.cases.length && d.cases[0].nifti_path) {
         viewerState.pseudo_id = d.cases[0].pseudo_id;
         csel.value = viewerState.pseudo_id;
-        await onCaseChanged();
+        await onCaseChanged(false);
       }
       renderROIs(d.rois || []);
     }
@@ -487,9 +518,12 @@
       if (mode === '3d') load3DMesh();
     }
 
-    async function onCaseChanged() {
+    async function onCaseChanged(preserveRoi = false) {
       const pid = document.getElementById('caseSelect').value;
       if (!pid || !currentCohortId) return;
+      if (!preserveRoi && pid !== viewerState.pseudo_id) {
+        viewerState.roi_id = null;
+      }
       viewerState.pseudo_id = pid;
       try {
         const m = await api(`/api/cohorts/${currentCohortId}/cases/${pid}/volume-meta`);
@@ -504,13 +538,18 @@
           viewerState.slice_y = Math.floor(ny / 2);
           viewerState.slice_z = Math.floor(nz / 2);
           if (m.meta.rois && m.meta.rois.length) {
-            const target = m.meta.rois.find(r => r.is_target_nodule) || m.meta.rois[0];
-            if (!viewerState.roi_id) viewerState.roi_id = target.roi_id;
+            const belongsToCase = m.meta.rois.some(r => r.roi_id === viewerState.roi_id);
+            const target = belongsToCase
+              ? m.meta.rois.find(r => r.roi_id === viewerState.roi_id)
+              : (m.meta.rois.find(r => r.is_target_nodule) || m.meta.rois[0]);
+            viewerState.roi_id = target.roi_id;
             if (target.centroid_xyz) {
               viewerState.slice_x = target.centroid_xyz[0];
               viewerState.slice_y = target.centroid_xyz[1];
               viewerState.slice_z = target.centroid_xyz[2];
             }
+          } else {
+            viewerState.roi_id = null;
           }
           syncPlaneSliders();
         }
@@ -615,20 +654,10 @@
       updateViewerCtxPill();
     }
 
-    // --- v1.3 3D Surface Model Viewer (Local Three.js + Zero-Dependency Canvas 3D Fallback) ---
-    function tryLoadLocalThree() {
-      if (meshState.threeAttempted || window.THREE) return;
-      meshState.threeAttempted = true;
-      const s = document.createElement('script');
-      s.src = '/static/vendor/three.min.js';
-      s.onload = () => { if (meshState.data) render3DScene(); };
-      s.onerror = () => {}; // Silently use built-in zero-dependency Canvas 3D renderer
-      document.head.appendChild(s);
-    }
+    // --- v1.3 3D Surface Model Viewer (Zero-Dependency Pure-CPU Canvas 3D Renderer) ---
     async function load3DMesh() {
       if (!currentCohortId || !viewerState.pseudo_id) return;
-      tryLoadLocalThree();
-      const qs = viewerState.roi_id ? `?roi_id=${viewerState.roi_id}&include_lung=true` : '?include_lung=true';
+      const qs = viewerState.roi_id ? `?roi_id=${encodeURIComponent(viewerState.roi_id)}&include_lung=true` : '?include_lung=true';
       const res = await api(`/api/cohorts/${currentCohortId}/cases/${viewerState.pseudo_id}/mesh${qs}`);
       if (!res.ok) {
         document.getElementById('meshStatsLine').textContent = res.message || '无法生成 3D 表面网格。';
@@ -749,14 +778,18 @@
       const box = document.getElementById('roiTable');
       if (!rois.length) { box.innerHTML = '<span style="font-size:11px;color:var(--muted)">暂无候选 ROI</span>'; return; }
       box.innerHTML = '<table><tr><th>靶</th><th>ROI</th><th>状态</th><th>体积</th><th>肺叶</th><th>操作</th></tr>' +
-        rois.map(r => `<tr>
-          <td><button class="sm sec" onclick="reviewROI('${r.roi_id}','set_target')">${r.is_target_nodule?'★':'☆'}</button></td>
-          <td><a href="#" style="color:#5eead4" onclick="focusROI('${r.pseudo_id}','${r.roi_id}');return false">${r.roi_id}</a></td>
-          <td>${r.status}</td><td>${r.volume_mm3}</td><td>${r.lobe_label}</td>
-          <td><button class="sm" onclick="reviewROI('${r.roi_id}','approve')">保留</button> <button class="sm danger" onclick="reviewROI('${r.roi_id}','reject_fp')">剔除</button></td>
-        </tr>`).join('') + '</table>';
+        rois.map(r => {
+          const rid = escapeHtml(r.roi_id);
+          const pid = escapeHtml(r.pseudo_id);
+          return `<tr>
+          <td><button class="sm sec" onclick="reviewROI('${rid}','set_target')">${r.is_target_nodule?'★':'☆'}</button></td>
+          <td><a href="#" style="color:#5eead4" onclick="focusROI('${pid}','${rid}');return false">${rid}</a></td>
+          <td>${escapeHtml(r.status)}</td><td>${escapeHtml(r.volume_mm3)}</td><td>${escapeHtml(r.lobe_label)}</td>
+          <td><button class="sm" onclick="reviewROI('${rid}','approve')">保留</button> <button class="sm danger" onclick="reviewROI('${rid}','reject_fp')">剔除</button></td>
+        </tr>`;
+        }).join('') + '</table>';
     }
-    function focusROI(pid, rid) { viewerState.pseudo_id = pid; viewerState.roi_id = rid; document.getElementById('caseSelect').value = pid; onCaseChanged(); }
+    async function focusROI(pid, rid) { viewerState.pseudo_id = pid; viewerState.roi_id = rid; document.getElementById('caseSelect').value = pid; await onCaseChanged(true); }
 
     async function attachCohortCSV() {
       const res = await api(`/api/cohorts/${currentCohortId}/clinical-csv`, 'POST', {
@@ -797,15 +830,24 @@
     }
     async function pollJob() {
       if (!activeJobId) return;
-      const r = await api(`/api/jobs/${activeJobId}`);
-      const j = r.job;
-      const pct = j.total ? Math.round((j.completed / j.total) * 100) : 100;
-      document.getElementById('jobProgressFill').style.width = pct + '%';
-      document.getElementById('jobStatusLabel').textContent = `${j.status} (${j.completed}/${j.total})`;
-      if (['COMPLETED', 'CANCELLED', 'FAILED'].includes(j.status)) {
+      try {
+        const r = await api(`/api/jobs/${activeJobId}`);
+        if (!r || !r.ok || !r.job) {
+          clearInterval(pollTimer);
+          document.getElementById('jobStatusLabel').textContent = '任务不可用';
+          return;
+        }
+        const j = r.job;
+        const pct = j.total ? Math.round((j.completed / j.total) * 100) : 100;
+        document.getElementById('jobProgressFill').style.width = pct + '%';
+        document.getElementById('jobStatusLabel').textContent = `${j.status} (${j.completed}/${j.total})`;
+        if (['COMPLETED', 'CANCELLED', 'FAILED'].includes(j.status)) {
+          clearInterval(pollTimer);
+          addStep(`✓ 异步任务 ${j.job_id} 结束：${j.status} (${j.completed}/${j.total})`);
+          await selectCohort(currentCohortId);
+        }
+      } catch (e) {
         clearInterval(pollTimer);
-        addStep(`✓ 异步任务 ${j.job_id} 结束：${j.status} (${j.completed}/${j.total})`);
-        await selectCohort(currentCohortId);
       }
     }
     async function cancelActiveJob() {
@@ -981,24 +1023,26 @@
       box.innerHTML = (res.data.skills || []).map(s => {
         const lockTag = s.blocked_by_privacy ? '<span class="badge warn">🔒 LOCAL_ONLY 已锁定</span>' :
                         (s.requires_internet ? '<span class="badge hybrid">联网</span>' : '<span class="badge local">离线可用</span>');
-        const guards = (s.guardrails || []).map(g => `<span class="badge">${g}</span>`).join(' ');
+        const guards = (s.guardrails || []).map(g => `<span class="badge">${escapeHtml(g)}</span>`).join(' ');
         const disabledAttr = (!s.available) ? 'disabled' : '';
         const checkedAttr = s.enabled ? 'checked' : '';
+        const sid = escapeHtml(s.skill_id);
         return `<div style="border:1px solid var(--border);border-radius:8px;padding:10px;background:#0f172a;display:flex;justify-content:space-between;gap:10px;align-items:flex-start">
           <div>
-            <div style="font-weight:600;font-size:13px">${s.name} <span class="badge">${s.category}</span> ${lockTag}</div>
-            <div style="font-size:12px;color:#94a3b8;margin:4px 0">${s.description}</div>
+            <div style="font-weight:600;font-size:13px">${escapeHtml(s.name)} <span class="badge">${escapeHtml(s.category)}</span> ${lockTag}</div>
+            <div style="font-size:12px;color:#94a3b8;margin:4px 0">${escapeHtml(s.description)}</div>
             <div class="row" style="gap:4px;flex-wrap:wrap">${guards}</div>
           </div>
           <label style="white-space:nowrap;font-size:12px;cursor:pointer">
-            <input type="checkbox" ${checkedAttr} ${disabledAttr} onchange="toggleSkill('${s.skill_id}', this.checked)" />
+            <input type="checkbox" ${checkedAttr} ${disabledAttr} onchange="toggleSkill('${sid}', this.checked)" />
             ${s.enabled ? '已启用' : '已停用'}
           </label>
         </div>`;
       }).join('');
     }
     async function toggleSkill(skillId, enabled) {
-      await api(`/api/skills/${skillId}`, 'PATCH', { enabled });
+      const res = await api(`/api/skills/${encodeURIComponent(skillId)}`, 'PATCH', { enabled });
+      if (!res.ok) alert(res.message || '切换技能状态失败');
       loadSkills();
     }
     async function runQuickTranslate() {

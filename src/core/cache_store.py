@@ -249,6 +249,7 @@ class CacheStore:
             )
             if report_stale is True:
                 conn.execute("UPDATE stats_runs SET stale = 1 WHERE cohort_id = ?", (cohort_id,))
+                conn.execute("UPDATE modeling_runs SET stale = 1 WHERE cohort_id = ?", (cohort_id,))
         return self.get_cohort(cohort_id)  # type: ignore[return-value]
 
     # --- Batches ---

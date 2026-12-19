@@ -50,18 +50,32 @@ def _apply_filters(df: pd.DataFrame, filters: dict[str, Any] | None) -> pd.DataF
     if not filters:
         return df
     out = df.copy()
+    if "min_slice_thickness_mm" in filters and "slice_thickness_mm" in out.columns:
+        out = out[out["slice_thickness_mm"].astype(float) >= float(filters["min_slice_thickness_mm"])]
     if "max_slice_thickness_mm" in filters and "slice_thickness_mm" in out.columns:
         out = out[out["slice_thickness_mm"].astype(float) <= float(filters["max_slice_thickness_mm"])]
     if "manufacturer" in filters and "manufacturer" in out.columns:
         allowed = filters["manufacturer"]
         if isinstance(allowed, str):
             allowed = [allowed]
-        out = out[out["manufacturer"].isin(allowed)]
+        allowed_upper = {str(x).strip().upper() for x in allowed}
+        out = out[out["manufacturer"].astype(str).str.strip().str.upper().isin(allowed_upper)]
+    if "exclude_manufacturer" in filters and "manufacturer" in out.columns:
+        excluded = filters["exclude_manufacturer"]
+        if isinstance(excluded, str):
+            excluded = [excluded]
+        excluded_upper = {str(x).strip().upper() for x in excluded}
+        out = out[~out["manufacturer"].astype(str).str.strip().str.upper().isin(excluded_upper)]
     if "lobe_label" in filters and "lobe_label" in out.columns:
         allowed_lobes = filters["lobe_label"]
         if isinstance(allowed_lobes, str):
             allowed_lobes = [allowed_lobes]
         out = out[out["lobe_label"].isin(allowed_lobes)]
+    if "exclude_lobe_label" in filters and "lobe_label" in out.columns:
+        excluded_lobes = filters["exclude_lobe_label"]
+        if isinstance(excluded_lobes, str):
+            excluded_lobes = [excluded_lobes]
+        out = out[~out["lobe_label"].isin(excluded_lobes)]
     if "min_volume_mm3" in filters and "feat_volume_mm3" in out.columns:
         out = out[out["feat_volume_mm3"].astype(float) >= float(filters["min_volume_mm3"])]
     if "max_volume_mm3" in filters and "feat_volume_mm3" in out.columns:

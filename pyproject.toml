@@ -1,6 +1,6 @@
 [project]
 name = "clinresearch-agent"
-version = "0.1.0"
+version = "1.5.0"
 description = "Department-level non-diagnostic medical imaging research AI Agent workbench"
 readme = "README.md"
 requires-python = ">=3.11"

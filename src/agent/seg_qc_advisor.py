@@ -118,7 +118,7 @@ def advise_seg_qc(
     seg_qc: dict[str, Any],
     question: str = "请结合本例分割质控结果说明哪些特征可保留、哪些需慎用及处置建议。",
     llm_client: LLMClient | None = None,
-    enable_thinking: bool | None = True,
+    enable_thinking: bool | None = False,
 ) -> ToolResult:
     """Generate dual-validated methodological disposition advice from deterministic seg_qc.json."""
     q = (question or "").strip()

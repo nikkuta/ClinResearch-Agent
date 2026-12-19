@@ -10,6 +10,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+
 from src.core.contracts import ErrorCode, ToolResult
 
 _THREAD_LOCK = threading.Lock()
@@ -31,33 +36,52 @@ class GPUMutex:
             return
         try:
             pid_text = self.lock_file.read_text(encoding="utf-8").strip()
+            if not pid_text:
+                return
             pid = int(pid_text)
             os.kill(pid, 0)
         except (ValueError, ProcessLookupError, PermissionError, OSError):
-            try:
-                self.lock_file.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if fcntl is None:
+                try:
+                    self.lock_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     @contextmanager
     def acquire(self, owner: str = "gpu_task") -> Iterator[None]:
         global _ACTIVE_GPU_JOBS
         _THREAD_LOCK.acquire()
-        if self.lock_file:
-            self._cleanup_stale_lock()
-            self.lock_file.write_text(str(os.getpid()), encoding="utf-8")
-        with _ACTIVE_GUARD:
-            _ACTIVE_GPU_JOBS += 1
+        lock_fd = None
         try:
+            if self.lock_file:
+                self.lock_file.parent.mkdir(parents=True, exist_ok=True)
+                lock_fd = open(self.lock_file, "a+", encoding="utf-8")
+                if fcntl is not None:
+                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+                lock_fd.seek(0)
+                lock_fd.truncate()
+                lock_fd.write(str(os.getpid()))
+                lock_fd.flush()
+            with _ACTIVE_GUARD:
+                _ACTIVE_GPU_JOBS += 1
             yield
         finally:
             with _ACTIVE_GUARD:
                 _ACTIVE_GPU_JOBS = max(0, _ACTIVE_GPU_JOBS - 1)
-            if self.lock_file:
+            if lock_fd is not None:
                 try:
-                    self.lock_file.unlink(missing_ok=True)
+                    lock_fd.seek(0)
+                    lock_fd.truncate()
+                    lock_fd.flush()
+                    if fcntl is not None:
+                        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
                 except OSError:
                     pass
+                finally:
+                    try:
+                        lock_fd.close()
+                    except OSError:
+                        pass
             _THREAD_LOCK.release()
 
     @staticmethod
