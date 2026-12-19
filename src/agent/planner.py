@@ -96,7 +96,12 @@ def generate_analysis_plan(
             ensure_ascii=False,
         )
         for attempt in range(2):
-            resp = client.chat(system_prompt=_SYSTEM_PROMPT, user_prompt=user_prompt, json_mode=True)
+            resp = client.chat(
+                system_prompt=_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                json_mode=True,
+                enable_thinking=False,
+            )
             if not resp["ok"]:
                 warnings.append(f"LLM 调用失败（{resp['error']}），已降级为标准肺结节科研流水线。")
                 break
@@ -171,14 +176,44 @@ def parse_incremental_recompute_query(query: str) -> ToolResult:
         )
 
     filters: dict[str, Any] = {}
-    # Parse slice thickness filter: e.g. "剔除层厚 > 2mm" or "层厚 <= 1.5mm"
-    m_thick = re.search(r"层厚\s*(?:>|>=|大于|超过|<=|小于等于)?\s*(\d+(?:\.\d+)?)\s*mm", q, flags=re.IGNORECASE)
-    if m_thick:
-        filters["max_slice_thickness_mm"] = float(m_thick.group(1))
+    # Parse lower-bound slice thickness: e.g. "不要薄层小于 1.0mm" or "层厚 >= 1.0mm"
+    m_min_thick = re.search(
+        r"(?:不要(?:薄层)?|剔除).{0,6}(?:小于|<)\s*(\d+(?:\.\d+)?)\s*mm|层厚\s*(?:>=|>|大于等于)\s*(\d+(?:\.\d+)?)\s*mm",
+        q,
+        flags=re.IGNORECASE,
+    )
+    if m_min_thick:
+        val_str = m_min_thick.group(1) or m_min_thick.group(2)
+        if not re.search(r"剔除\s*层厚\s*(?:>|>=)", q, flags=re.IGNORECASE):
+            filters["min_slice_thickness_mm"] = float(val_str)
 
-    # Parse manufacturer filter
-    for mfr in ("SIEMENS", "GE", "PHILIPS", "TOSHIBA", "CANON", "UIH"):
-        if mfr.lower() in q.lower():
+    # Parse upper-bound slice thickness: e.g. "剔除层厚 > 2mm" or "层厚 <= 1.5mm"
+    m_max_thick = re.search(
+        r"(?:剔除|排除).{0,6}层厚\s*(?:>|>=|大于|超过)\s*(\d+(?:\.\d+)?)\s*mm|层厚\s*(?:<=|小于等于|<|小于)\s*(\d+(?:\.\d+)?)\s*mm",
+        q,
+        flags=re.IGNORECASE,
+    )
+    if m_max_thick:
+        val_str = m_max_thick.group(1) or m_max_thick.group(2)
+        filters["max_slice_thickness_mm"] = float(val_str)
+
+    # Parse manufacturer include/exclude filters
+    mfr_aliases = {
+        "SIEMENS": ("siemens", "西门子"),
+        "GE": ("ge", "通用"),
+        "PHILIPS": ("philips", "飞利浦"),
+        "TOSHIBA": ("toshiba", "东芝"),
+        "CANON": ("canon", "佳能"),
+        "UIH": ("uih", "联影"),
+    }
+    for mfr, aliases in mfr_aliases.items():
+        alias_pat = "|".join(re.escape(a) for a in aliases)
+        neg_pat = rf"(?:剔除|排除|不要|别用|去掉|不看|不含).{{0,8}}\b(?:{alias_pat})\b"
+        if re.search(neg_pat, q, flags=re.IGNORECASE) or re.search(
+            rf"(?:剔除|排除|不要|别用|去掉|不看|不含).{{0,8}}(?:{alias_pat})", q, flags=re.IGNORECASE
+        ):
+            filters.setdefault("exclude_manufacturer", []).append(mfr)
+        elif re.search(rf"(?<![A-Za-z])(?:{alias_pat})(?![A-Za-z])", q, flags=re.IGNORECASE):
             filters.setdefault("manufacturer", []).append(mfr)
 
     # Parse lobe filter

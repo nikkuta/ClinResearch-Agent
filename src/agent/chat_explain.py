@@ -152,6 +152,7 @@ def answer_methodology_question(
     question: str,
     stats_result: dict[str, Any],
     llm_client: LLMClient | None = None,
+    enable_thinking: bool | None = None,
 ) -> ToolResult:
     """Answer user's statistical/methodology question while strictly resisting sycophancy."""
     q = (question or "").strip()
@@ -186,6 +187,7 @@ def answer_methodology_question(
         resp = client.chat(
             system_prompt=_SYSTEM_PROMPT,
             user_prompt=json.dumps({"question": q, "deterministic_stats": safe_stats}, ensure_ascii=False),
+            enable_thinking=enable_thinking,
         )
         if resp["ok"] and resp["content"].strip():
             cand = resp["content"].strip()

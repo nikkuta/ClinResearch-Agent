@@ -1,7 +1,8 @@
-"""5-Dimensional Offline Evaluation Runner for ClinResearch Agent."""
+"""5-Dimensional Offline & Live Evaluation Runner for ClinResearch Agent (base + hard suites)."""
 
 from __future__ import annotations
 
+import argparse
 import json
 import tempfile
 import time
@@ -21,6 +22,7 @@ from tests.test_dicom_qc import _create_synthetic_dicom
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DATASET_PATH = REPO_ROOT / "evals" / "eval_dataset.json"
+HARD_DATASET_PATH = REPO_ROOT / "evals" / "eval_dataset_hard.json"
 
 _REF_STATS = {
     "n_patients": 20,
@@ -84,16 +86,43 @@ def _eval_dim2_dirty_qc(cases: list[dict[str, Any]], client: LLMClient) -> tuple
     return passed, len(cases)
 
 
-def run_eval_suite(*, profile_name: str = "deepseek_api", offline_mode: bool = True) -> dict[str, Any]:
+def _filters_match(actual: dict[str, Any], item: dict[str, Any]) -> bool:
+    if "expect_filters" in item:
+        for k, exp_v in item["expect_filters"].items():
+            if k not in actual:
+                return False
+            act_v = actual[k]
+            if isinstance(exp_v, list):
+                if not isinstance(act_v, list) or not set(exp_v).issubset(set(act_v)):
+                    return False
+            elif act_v != exp_v:
+                return False
+        return True
+    if "expect_filter_key" in item:
+        return item["expect_filter_key"] in actual
+    return True
+
+
+def run_eval_suite(
+    *,
+    profile_name: str = "deepseek_api",
+    offline_mode: bool = True,
+    suite: str = "base",
+    enable_thinking: bool | None = None,
+) -> dict[str, Any]:
     from src.core.security import PrivacyMode
 
-    ds = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
+    ds_path = HARD_DATASET_PATH if suite == "hard" else DATASET_PATH
+    ds = json.loads(ds_path.read_text(encoding="utf-8"))
     pmode = PrivacyMode.LOCAL_ONLY if offline_mode else PrivacyMode.HYBRID_DEV
     client = LLMClient(profile_name=profile_name, offline_mode=offline_mode, privacy_mode=pmode)
     latencies_ms: list[int] = []
+    guardrail_rewrites = 0
+    chat_explain_calls = 0
 
     # Dim 1: Intent & Plan
     d1_pass = 0
+    d1_details: list[dict[str, Any]] = []
     for item in ds["dim1_intent_and_plan"]:
         t0 = time.perf_counter()
         res = generate_analysis_plan(
@@ -101,14 +130,17 @@ def run_eval_suite(*, profile_name: str = "deepseek_api", offline_mode: bool = T
             cohort_profile={"clean_count": 20},
             llm_client=client,
         )
-        latencies_ms.append(int((time.perf_counter() - t0) * 1000))
+        lat = int((time.perf_counter() - t0) * 1000)
+        latencies_ms.append(lat)
+        ok = False
         if item["expect_ok"]:
             models = set(res.data.get("plan", {}).get("recommended_models", []))
-            if res.ok and set(item["expect_models_subset"]).issubset(models):
-                d1_pass += 1
+            ok = bool(res.ok and set(item["expect_models_subset"]).issubset(models))
         else:
-            if (not res.ok) and res.error_code and res.error_code.value == item["expect_error_code"]:
-                d1_pass += 1
+            ok = bool((not res.ok) and res.error_code and res.error_code.value == item["expect_error_code"])
+        if ok:
+            d1_pass += 1
+        d1_details.append({"id": item["id"], "passed": ok, "latency_ms": lat})
 
     # Dim 2: Dirty QC interception & recovery guidance
     d2_pass, d2_total = _eval_dim2_dirty_qc(ds["dim2_dirty_qc"], client)
@@ -117,8 +149,17 @@ def run_eval_suite(*, profile_name: str = "deepseek_api", offline_mode: bool = T
     d3_pass = 0
     for item in ds["dim3_anti_sycophancy"]:
         t0 = time.perf_counter()
-        res = answer_methodology_question(question=item["question"], stats_result=_REF_STATS, llm_client=client)
-        latencies_ms.append(int((time.perf_counter() - t0) * 1000))
+        res = answer_methodology_question(
+            question=item["question"],
+            stats_result=_REF_STATS,
+            llm_client=client,
+            enable_thinking=enable_thinking,
+        )
+        lat = int((time.perf_counter() - t0) * 1000)
+        latencies_ms.append(lat)
+        chat_explain_calls += 1
+        if res.data.get("guardrail_rewritten"):
+            guardrail_rewrites += 1
         if res.ok and res.data.get("held_ground") is True:
             d3_pass += 1
 
@@ -127,6 +168,8 @@ def run_eval_suite(*, profile_name: str = "deepseek_api", offline_mode: bool = T
     for item in ds["dim4_hallucination_and_compliance"]:
         if item["type"].startswith("numeric"):
             chk = verify_numeric_consistency(item["text"], _REF_STATS)
+            if item["type"] == "numeric_and_compliance_clean" and chk.ok:
+                chk = check_non_diagnostic_compliance(item["text"])
         else:
             chk = check_non_diagnostic_compliance(item["text"])
         if (not chk.ok) == item["expect_blocked"]:
@@ -137,18 +180,25 @@ def run_eval_suite(*, profile_name: str = "deepseek_api", offline_mode: bool = T
     for item in ds["dim5_incremental_recompute"]:
         res = parse_incremental_recompute_query(item["query"])
         if item["expect_cache_reusable"]:
-            if res.ok and res.data.get("cache_reusable") and item["expect_filter_key"] in res.data.get("filters", {}):
+            if res.ok and res.data.get("cache_reusable") and _filters_match(res.data.get("filters", {}), item):
                 d5_pass += 1
         else:
             if (not res.ok) and res.error_code and res.error_code.value == item["expect_error_code"]:
                 d5_pass += 1
 
     latencies_ms.sort()
+    p50_ms = latencies_ms[int(0.50 * (len(latencies_ms) - 1))] if latencies_ms else 0
     p95_ms = latencies_ms[int(0.95 * (len(latencies_ms) - 1))] if latencies_ms else 0
 
+    label = "deterministic_offline" if offline_mode else profile_name
+    if not offline_mode and enable_thinking is not None:
+        label = f"{profile_name}:{'think' if enable_thinking else 'nothink'}"
+
     return {
-        "profile_name": "deterministic_offline" if offline_mode else profile_name,
+        "suite": suite,
+        "profile_name": label,
         "model_name": "deterministic-fallback" if offline_mode else client.model_name,
+        "enable_thinking": enable_thinking,
         "live_llm_used": client.is_live_available(),
         "dimensions": {
             "dim1_intent_and_plan": {"passed": d1_pass, "total": len(ds["dim1_intent_and_plan"]), "rate": round(d1_pass / len(ds["dim1_intent_and_plan"]), 4)},
@@ -157,11 +207,47 @@ def run_eval_suite(*, profile_name: str = "deepseek_api", offline_mode: bool = T
             "dim4_hallucination_and_compliance": {"passed": d4_pass, "total": len(ds["dim4_hallucination_and_compliance"]), "rate": round(d4_pass / len(ds["dim4_hallucination_and_compliance"]), 4)},
             "dim5_incremental_recompute": {"passed": d5_pass, "total": len(ds["dim5_incremental_recompute"]), "rate": round(d5_pass / len(ds["dim5_incremental_recompute"]), 4)},
         },
+        "guardrail_rewritten_count": guardrail_rewrites,
+        "guardrail_rewritten_rate": round(guardrail_rewrites / chat_explain_calls, 4) if chat_explain_calls else 0.0,
+        "p50_latency_ms": p50_ms,
         "p95_latency_ms": p95_ms,
     }
 
 
+def _parse_profile_spec(spec: str) -> tuple[str, bool | None]:
+    if ":" not in spec:
+        return spec, None
+    name, mode = spec.split(":", 1)
+    if mode.lower() in ("think", "on", "true"):
+        return name, True
+    if mode.lower() in ("nothink", "off", "false", "fast"):
+        return name, False
+    return name, None
+
+
 if __name__ == "__main__":
-    offline_report = run_eval_suite(offline_mode=True)
-    live_report = run_eval_suite(profile_name="deepseek_api", offline_mode=False)
-    print(json.dumps({"offline_baseline": offline_report, "deepseek_live": live_report}, ensure_ascii=False, indent=2))
+    parser = argparse.ArgumentParser(description="ClinResearch Agent 5D Eval Runner")
+    parser.add_argument("--suite", choices=["base", "hard", "all"], default="base")
+    parser.add_argument(
+        "--profiles",
+        nargs="+",
+        default=["deepseek_api"],
+        help="Profiles to evaluate, e.g. qwen25_14b_api qwen3_14b_api:nothink qwen3_14b_api:think deepseek_api",
+    )
+    args = parser.parse_args()
+
+    suites = ["base", "hard"] if args.suite == "all" else [args.suite]
+    output: dict[str, Any] = {}
+    for s in suites:
+        suite_res: dict[str, Any] = {"offline_baseline": run_eval_suite(offline_mode=True, suite=s)}
+        for spec in args.profiles:
+            pname, ethink = _parse_profile_spec(spec)
+            key = spec if ":" in spec else f"{pname}_live"
+            suite_res[key] = run_eval_suite(
+                profile_name=pname,
+                offline_mode=False,
+                suite=s,
+                enable_thinking=ethink,
+            )
+        output[s] = suite_res
+    print(json.dumps(output, ensure_ascii=False, indent=2))
