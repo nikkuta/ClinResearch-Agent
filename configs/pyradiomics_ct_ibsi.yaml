@@ -1,0 +1,23 @@
+# Standard IBSI-aligned PyRadiomics parameter file for chest CT lung nodule research (non-diagnostic).
+setting:
+  binWidth: 25
+  label: 1
+  interpolator: "sitkBSpline"
+  resampledPixelSpacing: null
+  weightingNorm: null
+  normalize: false
+  removeOutliers: null
+  minimumROIDimensions: 2
+  minimumROISize: 4
+
+imageType:
+  Original: {}
+
+featureClass:
+  shape:
+  firstorder:
+  glcm:
+  glrlm:
+  glszm:
+  ngtdm:
+  gldm:

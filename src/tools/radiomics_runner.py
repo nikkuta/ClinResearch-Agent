@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -15,8 +16,100 @@ from scipy import ndimage, stats
 from src.core.cache_store import CacheStore
 from src.core.contracts import ErrorCode, ToolResult, compute_cache_key
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PARAMS_PRESET = "ibsi_ct_v1"
+DEFAULT_PYRADIOMICS_YAML = REPO_ROOT / "configs" / "pyradiomics_ct_ibsi.yaml"
 RADIOMICS_PARAMS_HASH = hashlib.sha256(DEFAULT_PARAMS_PRESET.encode("utf-8")).hexdigest()[:16]
+
+
+def _resolve_radiomics_backend(explicit: str | None = None) -> str:
+    raw = (explicit or os.environ.get("CLINRESEARCH_RADIOMICS_BACKEND", "auto")).strip().lower()
+    if raw not in ("auto", "real", "fallback"):
+        return "auto"
+    return raw
+
+
+def _pyradiomics_available() -> bool:
+    try:
+        import radiomics.featureextractor  # noqa: F401
+        import SimpleITK  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _extract_single_roi_pyradiomics(item: dict[str, Any], params_yaml: Path) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Extract standard IBSI features using real PyRadiomics + SimpleITK."""
+    from radiomics import featureextractor
+
+    pseudo_id = item["pseudo_id"]
+    roi_id = item["roi_id"]
+    try:
+        extractor = featureextractor.RadiomicsFeatureExtractor(str(params_yaml))
+        raw = extractor.execute(str(item["nifti_path"]), str(item["mask_path"]))
+    except Exception as exc:
+        return None, {
+            "pseudo_id": pseudo_id,
+            "roi_id": roi_id,
+            "error_code": ErrorCode.ERR_RADIOMICS_FAILED.value,
+            "detail": f"PyRadiomics 特征提取失败: {exc}",
+        }
+
+    feat_map: dict[str, float] = {}
+    for k, v in raw.items():
+        if not k.startswith("original_"):
+            continue
+        try:
+            fv = float(v)
+            if np.isfinite(fv):
+                feat_map[f"feat_{k.replace('original_', '')}"] = round(fv, 6)
+        except (TypeError, ValueError):
+            continue
+
+    row = {
+        "cache_key": item["cache_key"],
+        "cohort_id": item["cohort_id"],
+        "batch_id": item["batch_id"],
+        "batch_role": item.get("batch_role", "INTERNAL_TRAIN"),
+        "observer_id": item.get("observer_id", "primary"),
+        "pseudo_id": pseudo_id,
+        "patient_hash": item["patient_hash"],
+        "roi_id": roi_id,
+        "clinical_group": item.get("clinical_group"),
+        "manufacturer": item.get("manufacturer", "UNKNOWN"),
+        "slice_thickness_mm": item.get("slice_thickness_mm"),
+        "lobe_label": item.get("lobe_label", "UNKNOWN"),
+        "is_target_nodule": bool(item.get("is_target_nodule", False)),
+        "active": True,
+        "radiomics_backend": "pyradiomics_real",
+        **feat_map,
+    }
+    # Preserve canonical alias columns expected by downstream stats/modeling engines
+    alias_pairs = [
+        ("feat_volume_mm3", "feat_shape_MeshVolume"),
+        ("feat_max_diameter_mm", "feat_shape_Maximum3DDiameter"),
+        ("feat_surface_area_mm2", "feat_shape_SurfaceArea"),
+        ("feat_sphericity", "feat_shape_Sphericity"),
+        ("feat_elongation", "feat_shape_Elongation"),
+        ("feat_mean_hu", "feat_firstorder_Mean"),
+        ("feat_median_hu", "feat_firstorder_Median"),
+        ("feat_std_hu", "feat_firstorder_Variance"),
+        ("feat_p10_hu", "feat_firstorder_10Percentile"),
+        ("feat_p90_hu", "feat_firstorder_90Percentile"),
+        ("feat_skewness", "feat_firstorder_Skewness"),
+        ("feat_kurtosis", "feat_firstorder_Kurtosis"),
+        ("feat_energy", "feat_firstorder_Energy"),
+        ("feat_entropy", "feat_firstorder_Entropy"),
+        ("feat_glcm_contrast", "feat_glcm_Contrast"),
+        ("feat_glcm_homogeneity", "feat_glcm_Id"),
+        ("feat_glcm_energy", "feat_glcm_JointEnergy"),
+    ]
+    for alias, src_key in alias_pairs:
+        if alias not in row and src_key in row:
+            val = row[src_key]
+            row[alias] = round(float(np.sqrt(max(val, 0.0))), 6) if alias == "feat_std_hu" else val
+
+    return row, None
 
 
 def _extract_single_roi_features(item: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -127,6 +220,7 @@ def _extract_single_roi_features(item: dict[str, Any]) -> tuple[dict[str, Any] |
         "lobe_label": item.get("lobe_label", "UNKNOWN"),
         "is_target_nodule": bool(item.get("is_target_nodule", False)),
         "active": True,
+        "radiomics_backend": "rule_fallback",
         "feat_volume_mm3": round(volume_mm3, 4),
         "feat_max_diameter_mm": round(max_diameter_mm, 4),
         "feat_surface_area_mm2": round(surface_area_mm2, 4),
@@ -157,6 +251,8 @@ def run_radiomics_extraction(
     imaging_model_version: str = "1.0.0",
     params_preset: str = DEFAULT_PARAMS_PRESET,
     max_workers: int = 4,
+    backend: str | None = None,
+    params_yaml_path: str | Path | None = None,
 ) -> ToolResult:
     """Extract features in parallel on CPU, reusing Parquet cache whenever cache_key matches."""
     if not approved_items:
@@ -166,7 +262,28 @@ def run_radiomics_extraction(
             message="无已签批有效 ROI，无法执行组学特征提取。",
         )
 
-    params_hash = hashlib.sha256(params_preset.encode("utf-8")).hexdigest()[:16]
+    requested_backend = _resolve_radiomics_backend(backend)
+    params_yaml = Path(params_yaml_path or os.environ.get("CLINRESEARCH_PYRADIOMICS_PARAMS", str(DEFAULT_PYRADIOMICS_YAML)))
+    has_real = _pyradiomics_available() and params_yaml.exists()
+
+    if requested_backend == "real" and not has_real:
+        return ToolResult(
+            ok=False,
+            error_code=ErrorCode.ERR_RADIOMICS_FAILED,
+            message=(
+                "已强制指定 PyRadiomics 真后端（backend=real），但未检测到 `pyradiomics`/`SimpleITK` "
+                f"或参数文件缺失: {params_yaml}。"
+            ),
+        )
+
+    use_real = (requested_backend == "real") or (requested_backend == "auto" and has_real)
+    active_backend = "pyradiomics_real" if use_real else "rule_fallback"
+    warnings: list[str] = []
+    if requested_backend == "auto" and not use_real:
+        warnings.append("未检测到 pyradiomics/SimpleITK，当前使用规则特征近似（rule_fallback）。")
+
+    preset_tag = f"{params_preset}:{active_backend}"
+    params_hash = hashlib.sha256(preset_tag.encode("utf-8")).hexdigest()[:16] if use_real else hashlib.sha256(params_preset.encode("utf-8")).hexdigest()[:16]
     cached_keys = store.get_cached_keys(cohort_id)
 
     to_compute: list[dict[str, Any]] = []
@@ -191,8 +308,13 @@ def run_radiomics_extraction(
     failed_cases: list[dict[str, Any]] = []
 
     if to_compute:
+        worker_fn = (
+            (lambda it: _extract_single_roi_pyradiomics(it, params_yaml))
+            if use_real
+            else _extract_single_roi_features
+        )
         with ThreadPoolExecutor(max_workers=min(max_workers, len(to_compute))) as pool:
-            for row, err in pool.map(_extract_single_roi_features, to_compute):
+            for row, err in pool.map(worker_fn, to_compute):
                 if row is not None:
                     new_rows.append(row)
                 if err is not None:
@@ -212,22 +334,30 @@ def run_radiomics_extraction(
             error_code=ErrorCode(first_err),
             message=f"所有病例组学特征提取均失败（共 {len(failed_cases)} 例）。",
             data={
+                "backend": active_backend,
                 "feature_parquet_path": str(parquet_path),
                 "feature_count": 0,
                 "cache_hit_count": 0,
                 "recomputed_count": 0,
                 "failed_cases": failed_cases,
             },
+            warnings=warnings,
         )
 
     return ToolResult(
         ok=True,
-        message=f"组学特征提取完成：命中缓存 {cache_hit_count} 例，增量计算 {len(new_rows)} 例，失败 {len(failed_cases)} 例。",
+        message=(
+            f"组学特征提取完成（{active_backend}）：命中缓存 {cache_hit_count} 例，"
+            f"增量计算 {len(new_rows)} 例，失败 {len(failed_cases)} 例。"
+        ),
         data={
+            "backend": active_backend,
+            "params_yaml_path": str(params_yaml) if use_real else None,
             "feature_parquet_path": str(parquet_path),
             "feature_count": len(feature_cols),
             "cache_hit_count": cache_hit_count,
             "recomputed_count": len(new_rows),
             "failed_cases": failed_cases,
         },
+        warnings=warnings,
     )

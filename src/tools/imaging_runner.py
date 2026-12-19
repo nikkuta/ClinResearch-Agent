@@ -265,6 +265,8 @@ def run_imaging_pipeline_for_case(
             timeout_seconds=3.0,
         )
 
+    backends: dict[str, str] = {}
+
     # Step 1: Lung/lobe anatomy segmentation (optional)
     if "totalsegmentator_lung" in model_ids:
         entry = registry["totalsegmentator_lung"]
@@ -276,6 +278,13 @@ def run_imaging_pipeline_for_case(
         res = mutex.run_gpu_subprocess(cmd, timeout_seconds=timeout_seconds)
         if not res.ok:
             return res
+        try:
+            ts_payload = json.loads(res.data["stdout"].strip().splitlines()[-1])
+            backends["totalsegmentator_lung"] = str(ts_payload.get("backend", "unknown"))
+            if ts_payload.get("warning"):
+                warnings.append(str(ts_payload["warning"]))
+        except Exception:
+            backends["totalsegmentator_lung"] = "unknown"
 
     # Step 2: Lung nodule quantitative detection/segmentation
     roi_candidates: list[dict[str, Any]] = []
@@ -304,6 +313,9 @@ def run_imaging_pipeline_for_case(
             return res
 
         payload = json.loads(res.data["stdout"].strip().splitlines()[-1])
+        backends["monai_lung_nodule"] = str(payload.get("backend", "unknown"))
+        if payload.get("warning"):
+            warnings.append(str(payload["warning"]))
         roi_candidates = payload.get("roi_candidates", [])
         for cand in roi_candidates:
             preview = render_slice_preview_png(
@@ -318,7 +330,11 @@ def run_imaging_pipeline_for_case(
             ok=False,
             error_code=ErrorCode.ERR_EMPTY_MASK,
             message=f"病例 {pseudo_id} 未自动检出候选结节（空 Mask），请在 M4 使用单点补漏手动定位。",
-            data={"roi_candidates": [], "lung_mask_path": str(lung_mask_path) if lung_mask_path else None},
+            data={
+                "roi_candidates": [],
+                "lung_mask_path": str(lung_mask_path) if lung_mask_path else None,
+                "backends": backends,
+            },
             warnings=warnings,
         )
 
@@ -328,6 +344,7 @@ def run_imaging_pipeline_for_case(
         data={
             "roi_candidates": roi_candidates,
             "lung_mask_path": str(lung_mask_path) if lung_mask_path else None,
+            "backends": backends,
         },
         warnings=warnings,
     )
