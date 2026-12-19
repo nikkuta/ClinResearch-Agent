@@ -26,6 +26,8 @@ profiles:
     api_key_env: "SILICONFLOW_API_KEY"
     uses_local_gpu: false
     est_vram_gb: 0.0
+    supports_thinking: true
+    default_thinking: false
     timeout_seconds: 90
 
   qwen25_14b_local:

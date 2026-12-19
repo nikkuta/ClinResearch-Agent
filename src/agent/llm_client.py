@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -17,9 +18,40 @@ from src.core.security import PrivacyMode, get_privacy_mode, is_local_url
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LLM_PROFILES = REPO_ROOT / "configs" / "llm_profiles.yaml"
 
+_CLOSED_THINK_RE = re.compile(r"<think\b[^>]*>(.*?)</think\s*>", flags=re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"<think\b[^>]*>(.*)$", flags=re.IGNORECASE | re.DOTALL)
+
+
+def strip_think_tags(text: str) -> tuple[str, bool, int]:
+    """Deterministically strip closed and truncated <think> blocks from model output.
+
+    Returns (cleaned_text, thinking_stripped, thinking_chars).
+    """
+    if not text:
+        return "", False, 0
+    thinking_chars = 0
+    stripped = False
+
+    def _replace_closed(match: re.Match[str]) -> str:
+        nonlocal thinking_chars, stripped
+        stripped = True
+        thinking_chars += len(match.group(1))
+        return ""
+
+    cleaned = _CLOSED_THINK_RE.sub(_replace_closed, text)
+
+    def _replace_unclosed(match: re.Match[str]) -> str:
+        nonlocal thinking_chars, stripped
+        stripped = True
+        thinking_chars += len(match.group(1))
+        return ""
+
+    cleaned = _UNCLOSED_THINK_RE.sub(_replace_unclosed, cleaned)
+    return cleaned.strip(), stripped, thinking_chars
+
 
 class LLMClient:
-    """Routes LLM calls to DeepSeek API (HYBRID_DEV only) or local Ollama (serialized under gpu_mutex)."""
+    """Routes LLM calls to OpenAI-compatible APIs (HYBRID_DEV only) or local Ollama (serialized under gpu_mutex)."""
 
     def __init__(
         self,
@@ -39,6 +71,8 @@ class LLMClient:
         self.uses_local_gpu: bool = bool(self.profile.get("uses_local_gpu", False))
         raw_num_ctx = self.profile.get("num_ctx")
         self.num_ctx: int | None = int(raw_num_ctx) if raw_num_ctx is not None else None
+        self.supports_thinking: bool = bool(self.profile.get("supports_thinking", False))
+        self.default_thinking: bool = bool(self.profile.get("default_thinking", False))
         self.timeout_seconds: float = float(self.profile.get("timeout_seconds", 30.0))
         self.gpu_mutex = gpu_mutex or GPUMutex()
         self.offline_mode = offline_mode
@@ -64,9 +98,14 @@ class LLMClient:
         user_prompt: str,
         temperature: float = 0.0,
         json_mode: bool = False,
+        enable_thinking: bool | None = None,
     ) -> dict[str, Any]:
-        """Return {'ok': bool, 'content': str, 'model_name': str, 'latency_ms': int, 'error': str|None}."""
+        """Return {'ok', 'content', 'model_name', 'latency_ms', 'error', 'thinking_enabled', 'thinking_stripped', 'thinking_chars'}."""
         t0 = time.perf_counter()
+        use_thinking = (
+            self.default_thinking if enable_thinking is None else bool(enable_thinking)
+        ) if self.supports_thinking else False
+
         if self._is_blocked_by_privacy_mode():
             return {
                 "ok": False,
@@ -75,6 +114,9 @@ class LLMClient:
                 "latency_ms": int((time.perf_counter() - t0) * 1000),
                 "error": ErrorCode.ERR_PRIVACY_MODE_BLOCKED.value,
                 "privacy_blocked": True,
+                "thinking_enabled": False,
+                "thinking_stripped": False,
+                "thinking_chars": 0,
             }
 
         if not self.is_live_available():
@@ -84,6 +126,9 @@ class LLMClient:
                 "model_name": "deterministic-fallback",
                 "latency_ms": int((time.perf_counter() - t0) * 1000),
                 "error": "offline_or_no_api_key",
+                "thinking_enabled": False,
+                "thinking_stripped": False,
+                "thinking_chars": 0,
             }
 
         try:
@@ -100,6 +145,8 @@ class LLMClient:
                 }
                 if json_mode:
                     payload["response_format"] = {"type": "json_object"}
+                if self.supports_thinking:
+                    payload["enable_thinking"] = use_thinking
                 with httpx.Client(timeout=self.timeout_seconds) as client:
                     resp = client.post(
                         f"{self.base_url.rstrip('/')}/chat/completions",
@@ -108,13 +155,28 @@ class LLMClient:
                     )
                     resp.raise_for_status()
                     data = resp.json()
-                    content = data["choices"][0]["message"]["content"]
+                    raw_content = data["choices"][0]["message"].get("content") or ""
+                    cleaned, stripped, thinking_chars = strip_think_tags(raw_content)
+                    if stripped and not cleaned:
+                        return {
+                            "ok": False,
+                            "content": "",
+                            "model_name": self.model_name,
+                            "latency_ms": int((time.perf_counter() - t0) * 1000),
+                            "error": "empty_content_after_think_strip",
+                            "thinking_enabled": use_thinking,
+                            "thinking_stripped": True,
+                            "thinking_chars": thinking_chars,
+                        }
                     return {
                         "ok": True,
-                        "content": content,
+                        "content": cleaned,
                         "model_name": self.model_name,
                         "latency_ms": int((time.perf_counter() - t0) * 1000),
                         "error": None,
+                        "thinking_enabled": use_thinking,
+                        "thinking_stripped": stripped,
+                        "thinking_chars": thinking_chars,
                     }
 
             if self.provider == "ollama":
@@ -132,18 +194,37 @@ class LLMClient:
                 }
                 if json_mode:
                     payload["format"] = "json"
+                if self.supports_thinking or enable_thinking is not None:
+                    ollama_think = self.default_thinking if enable_thinking is None else bool(enable_thinking)
+                    payload["think"] = ollama_think
+                    use_thinking = ollama_think
                 with self.gpu_mutex.acquire(owner=f"ollama:{self.model_name}"):
                     with httpx.Client(timeout=self.timeout_seconds) as client:
                         resp = client.post(f"{self.base_url.rstrip('/')}/api/chat", json=payload)
                         resp.raise_for_status()
                         data = resp.json()
-                        content = data.get("message", {}).get("content", "")
+                        raw_content = data.get("message", {}).get("content", "") or ""
+                cleaned, stripped, thinking_chars = strip_think_tags(raw_content)
+                if stripped and not cleaned:
+                    return {
+                        "ok": False,
+                        "content": "",
+                        "model_name": self.model_name,
+                        "latency_ms": int((time.perf_counter() - t0) * 1000),
+                        "error": "empty_content_after_think_strip",
+                        "thinking_enabled": use_thinking,
+                        "thinking_stripped": True,
+                        "thinking_chars": thinking_chars,
+                    }
                 return {
                     "ok": True,
-                    "content": content,
+                    "content": cleaned,
                     "model_name": self.model_name,
                     "latency_ms": int((time.perf_counter() - t0) * 1000),
                     "error": None,
+                    "thinking_enabled": use_thinking,
+                    "thinking_stripped": stripped,
+                    "thinking_chars": thinking_chars,
                 }
         except Exception as exc:
             return {
@@ -152,6 +233,9 @@ class LLMClient:
                 "model_name": self.model_name,
                 "latency_ms": int((time.perf_counter() - t0) * 1000),
                 "error": str(exc),
+                "thinking_enabled": use_thinking,
+                "thinking_stripped": False,
+                "thinking_chars": 0,
             }
 
         return {
@@ -160,4 +244,7 @@ class LLMClient:
             "model_name": "deterministic-fallback",
             "latency_ms": int((time.perf_counter() - t0) * 1000),
             "error": f"unsupported_provider:{self.provider}",
+            "thinking_enabled": False,
+            "thinking_stripped": False,
+            "thinking_chars": 0,
         }
