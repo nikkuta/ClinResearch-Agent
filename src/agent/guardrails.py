@@ -133,6 +133,51 @@ def verify_numeric_consistency(text: str, deterministic_facts: dict[str, Any]) -
     return ToolResult(ok=True, message="数值一致性校验通过（零数值幻觉）。", data={"unmatched_numbers": []})
 
 
+def extract_numeric_tokens(text: str) -> list[str]:
+    """Extract normalized numeric tokens from text, skipping standard identifiers."""
+    cleaned = re.sub(r"\b(?:SUBJ|ROI|COH|BAT|STAT|Table|Figure|Fig|v|GroupKFold)[_-]?\d+(?:\.\d+)?\b", "", text)
+    raw_matches = re.findall(r"(?<![A-Za-z_])-?\d+(?:\.\d+)?%?", cleaned)
+    normalized: list[str] = []
+    for token in raw_matches:
+        is_pct = token.endswith("%")
+        num_str = token[:-1] if is_pct else token
+        try:
+            val = float(num_str)
+        except ValueError:
+            continue
+        # Canonical string preserving significant decimal precision
+        if val == int(val):
+            canon = f"{int(val)}"
+        else:
+            canon = f"{val:g}"
+        normalized.append(f"{canon}%" if is_pct else canon)
+    return normalized
+
+
+def verify_numeric_multiset_preserved(original_text: str, candidate_text: str) -> ToolResult:
+    """Ensure candidate text neither adds, alters, nor drops any numeric token from original_text."""
+    from collections import Counter
+
+    orig_counter = Counter(extract_numeric_tokens(original_text))
+    cand_counter = Counter(extract_numeric_tokens(candidate_text))
+
+    missing = list((orig_counter - cand_counter).elements())
+    added = list((cand_counter - orig_counter).elements())
+
+    if missing or added:
+        return ToolResult(
+            ok=False,
+            error_code=ErrorCode.ERR_NUMERIC_HALLUCINATION_BLOCKED,
+            message=f"检测到润色文本数字多重集与原稿不一致（缺失: {missing}，新增/篡改: {added}）。",
+            data={"missing_numbers": missing, "added_numbers": added},
+        )
+    return ToolResult(
+        ok=True,
+        message="数字多重集完全一致校验通过。",
+        data={"missing_numbers": [], "added_numbers": []},
+    )
+
+
 def sanitize_context_for_llm(payload: Any) -> Any:
     """Recursively strip any raw PII keys before sending context to any LLM."""
     if isinstance(payload, dict):
